@@ -128,6 +128,57 @@ except NoSpace:
 
 If a process dies at the `fault("after_rebuild_sync")` point, the new bytes are already synced into free slots but nothing references them yet: both the still-open instance and a reopened one keep enforcing the retired reads and the unfulfillable old reservation, and an identical retry completes the publish. Bytes written into not-yet-referenced slots simply remain unused.
 
+## Copying snapshots between volumes with a delta
+
+`export_delta(base, target, sink, *, fault=None)` streams the logical blocks that differ between two read-only snapshots as one self-describing binary package, and `apply_delta(source, *, fault=None)` decides whether to adopt it. Names must be existing snapshots; a missing name is a `KeyError` while `live`, a fork or a malformed name is a `ValueError`. Both snapshots' logical versions are fixed before the first byte is emitted, so deleting or recreating either name mid-stream cannot change what is sent. Equality is whole-block content, so a hole and an explicitly stored zero block are the same. Only differing blocks appear: a zero target block is a bodiless record, any other block carries its whole verified, uncompressed bytes. Both calls return the target checkpoint id as lowercase hex.
+
+The package uses big-endian fields: a header `struct.pack('>8sIII32s32s', b'COWDLT1\0', blocks, block_size, record_count, base_id, target_id)`, then ascending records `struct.pack('>IB', block, kind)` with `kind=0` (zero target, no body) or `kind=1` plus one full block, and finally a 32-byte SHA-256 of every preceding stream byte, after which the stream must end. The checkpoint id is `SHA-256(pack('>II', blocks, block_size) + concatenated per-block SHA-256 of each block's content)`, holes hashing the full zero block; it names only logical content, never snapshot names, layout or paths. Each volume may hold at most 4096 logical blocks, 512 slots and 1 MiB blocks, and a package at most 32 change records; beyond that a `ValueError` is raised and an over-large export writes nothing.
+
+`sink.write(bytes)` may short-write: any positive count is honored, and zero progress or an I/O error fails the transfer. `source.read(n)` may likewise return fewer bytes, and `b''` means EOF, so a real file object or `io.BytesIO` both work directly. The volume lock is never held during `write`/`read`, so the source volume keeps cleaning up snapshots and the destination keeps accepting ordinary writes while the stream is in flight. Only one export or import may own a volume at a time; a second overlapping request raises `DeltaBusy`, while reads and writes never wait for the transfer to finish. When a `fault` is supplied, export calls it as `fault('after_delta_record', block)` after each record has fully reached the sink (and before the next record or trailer), and apply calls it as `fault('before_delta_activate')` once the new bytes are durable but before the mapping swap.
+
+`apply_delta` collects and checksums the entire stream before taking the volume lock. A format or checksum problem (bad magic, geometry, non-ascending or duplicate blocks, truncation, trailing bytes, digest mismatch) is a `DeltaFormatError`; when the package's `base_id` differs from the current `live` — including because a local write landed during reception — it raises `DeltaBaseMismatch` whose `.current` is the live id in hex. On a matching base, a record that would not actually change logical content is rejected, and the received records must recompute to the advertised `target_id`, else `DeltaFormatError`. An empty package succeeds only against its own base. After a successful non-empty apply, re-delivering the same package compares against the new live and raises `DeltaBaseMismatch` like any stale base.
+
+When the base matches, every retained local block is actually read and digest-checked (a stored digest alone never stands in for that read), while blocks the delta replaces need no read. New non-zero bodies are encoded like `write` (compressed when smaller) and packed into healthy, unreserved, unoccupied free runs, all arranged before any image byte changes; if no arrangement fits, `NoSpace` is raised and neither image bytes nor mappings change, keeping real I/O errors distinct. Zero records drop the corresponding `live` mapping. The new extents are synced, then every `live` mapping changes in one transaction; other snapshots, forks, reservations and retired slots keep their usual rules. A crash after the sync but before the swap leaves the old `live` fully readable: the next access — from a reopened instance or one already open — forgets the dead transfer's occupancy and staging, and re-delivering the same package completes the target. Durable staging stays in the volume's own directory (`volume.delta`, at most `32 * block_size + 4096` bytes) and a single package of 32 one-MiB bodies stays within a 16 MiB Python peak.
+
+```python
+from volume import DeltaBaseMismatch, DeltaFormatError, Volume
+
+package, source_folder, backup_folder = 'package.bin', 'source-volume', 'backup-volume'
+
+source = Volume(source_folder, blocks=8, block_size=32, slot_size=16, slots=24)
+source.write(0, b'A' * 32)
+source.write(1, b'B' * 32)
+source.write(2, b'C' * 32)
+source.snapshot('base')
+source.write(0, bytes(range(32)))
+source.write(1, bytes(32))
+source.write(3, bytes(range(64, 96)))
+source.snapshot('target')
+with open(package, 'wb') as sink:
+    target_id = source.export_delta('base', 'target', sink)
+
+# A second volume with its own physical layout, already at the source's base.
+backup = Volume(backup_folder, blocks=8, block_size=32, slot_size=8, slots=40)
+backup.write(0, b'A' * 32)
+backup.write(1, b'B' * 32)
+backup.write(2, b'C' * 32)
+try:
+    with open(package, 'rb') as source_stream:
+        assert backup.apply_delta(source_stream) == target_id
+except DeltaBaseMismatch as stale:
+    # A local write moved live away from the package's base; do not guess.
+    # Re-export from the current live, or reconcile the local write and retry
+    # the same package once live matches the recorded base again.
+    print('stale base, live is now', stale.current)
+except DeltaFormatError as bad:
+    # Truncated or corrupt package: the image is untouched; send it again.
+    print('bad package:', bad)
+# On a crash after sync but before the swap, reapply the same package; the
+# old live stayed readable and the dead transfer's occupancy is reclaimed.
+```
+
+The example in `demo.py` runs the same two-volume copy end to end.
+
 Python 3.9+ with the standard library.
 
 ```sh
@@ -140,4 +191,5 @@ python3 -m venv .venv
 ```text
 Old=b'A' live=0001 layout=((0, 1), (1, 2))
 Write refused: no contiguous run of 2 slots; image=64 bytes
+Delta copied blocks 0, 1, 3 -> target id 1b9ad4d3...
 ```

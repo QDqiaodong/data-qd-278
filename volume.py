@@ -5,6 +5,7 @@ import json
 import os
 import re
 import sqlite3
+import struct
 import zlib
 from contextlib import closing, contextmanager, suppress
 from hashlib import sha256
@@ -27,6 +28,22 @@ class ForkConflict(ValueError):
         super().__init__(f'fork publish conflicts on logical blocks {list(self.blocks)}')
 
 
+class DeltaFormatError(ValueError):
+    """A delta stream is malformed, truncated or fails its digest checks."""
+
+
+class DeltaBaseMismatch(ValueError):
+    """A well-formed delta was built against a different live view."""
+
+    def __init__(self, current):
+        self.current = current
+        super().__init__(f'delta base does not match the current live identity {current}')
+
+
+class DeltaBusy(RuntimeError):
+    """Another export or import already owns the transfer role in this volume."""
+
+
 _RESERVATION_NAME = re.compile(r'[A-Za-z0-9._-]{1,64}\Z')
 _ROOT_NAME = re.compile(r'[A-Za-z0-9._-]{1,64}\Z')
 MAX_RESERVATIONS = 32
@@ -43,6 +60,16 @@ MAX_FORK_BLOCKS = 4096
 MAX_FORKS = 8
 MAX_FORK_WRITES = 8
 MAX_FORK_WATCHES = 8
+MAX_DELTA_BLOCKS = 4096
+MAX_DELTA_SLOTS = 512
+MAX_DELTA_BLOCK_SIZE = 2 ** 20
+MAX_DELTA_RECORDS = 32
+MAX_DELTA_STAGING = 32 * 2 ** 20 + 4096
+_DELTA_MAGIC = b'COWDLT1\x00'
+_DELTA_HEADER = struct.Struct('>8sIII32s32s')
+_DELTA_RECORD = struct.Struct('>IB')
+_DELTA_KIND_ZERO = 0
+_DELTA_KIND_BODY = 1
 _BASE_PREFIX = '#base#'
 _TRIAL_PREFIX = '#fork#'
 
@@ -58,6 +85,8 @@ class Volume:
         self._metadata = root / 'volume.sqlite'
         self._reloc = root / 'volume.reloc'
         self._publish_staging = root / 'volume.publish'
+        self._delta_stage = root / 'volume.delta'
+        self._transfer_file = root / 'volume.transfer'
         self._lockfile = root / 'volume.lock'
         self._blocks, self._block_size, self._slot_size, self._slots = blocks, block_size, slot_size, slots
         with self._locked():
@@ -99,6 +128,10 @@ class Volume:
                     logical INTEGER, digest BLOB, PRIMARY KEY (fork_name, logical))''')
                 db.execute('''CREATE TABLE IF NOT EXISTS publish_state (
                     id INTEGER PRIMARY KEY CHECK (id = 1), fork_name TEXT, phase TEXT, plan TEXT)''')
+                db.execute('''CREATE TABLE IF NOT EXISTS delta_state (
+                    id INTEGER PRIMARY KEY CHECK (id = 1), plan TEXT)''')
+                db.execute('''CREATE TABLE IF NOT EXISTS delta_extensions (
+                    start INTEGER, span INTEGER)''')
             self._recover()
 
     @contextmanager
@@ -148,6 +181,33 @@ class Volume:
             with suppress(OSError):
                 self._reloc.unlink()
         self._recover_publish()
+        self._recover_delta()
+
+    def _recover_delta(self):
+        """Release the occupancy an interrupted import reserved.
+
+        Staged bytes live only in slots still free when the import was planned
+        and in the extension table. The old live view was never remapped, so
+        forgetting the extensions restores the pre-import layout. A running
+        transfer is left entirely alone: its extension rows and staging bytes
+        belong to a live operation, not to residue.
+        """
+        handle = self._claim_transfer()
+        running = handle is None
+        try:
+            with self._transaction() as db:
+                row = db.execute('SELECT 1 FROM delta_state WHERE id = 1').fetchone()
+                if row is None:
+                    return
+                if running:
+                    return
+                db.execute('DELETE FROM delta_state WHERE id = 1')
+                db.execute('DELETE FROM delta_extensions')
+            with suppress(OSError):
+                self._delta_stage.unlink()
+        finally:
+            if handle is not None:
+                self._release_transfer(handle)
 
     def _recover_publish(self):
         """Resolve an interrupted fork publish.
@@ -228,7 +288,9 @@ class Volume:
 
     @staticmethod
     def _extents(db):
-        return tuple(db.execute('SELECT DISTINCT start, span FROM mapping ORDER BY start'))
+        rows = db.execute('SELECT DISTINCT start, span FROM mapping ORDER BY start').fetchall()
+        rows += db.execute('SELECT start, span FROM delta_extensions').fetchall()
+        return tuple(sorted(set(rows)))
 
     @staticmethod
     def _reservations(db):
@@ -268,14 +330,472 @@ class Volume:
         """Occupied extents as (first slot, number of slots), shared extents counted once."""
         with self._locked():
             self._recover()
+            self._recover_transfer()
             with self._transaction() as db:
                 return self._extents(db)
+
+    @contextmanager
+    def _transfer(self):
+        """Claim the volume's single export/import role without blocking I/O."""
+        handle = self._claim_transfer()
+        if handle is None:
+            raise DeltaBusy('another delta export or import owns this volume')
+        try:
+            yield
+        finally:
+            self._release_transfer(handle)
+
+    def _claim_transfer(self):
+        """Take the transfer role; None means another live transfer holds it."""
+        try:
+            handle = self._transfer_file.open('a')
+        except FileNotFoundError:
+            return None
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            handle.close()
+            return None
+        return handle
+
+    @staticmethod
+    def _release_transfer(handle):
+        with suppress(OSError):
+            fcntl.flock(handle, fcntl.LOCK_UN)
+        handle.close()
+
+    def _sweep_transfer(self):
+        """Residue-only cleanup used by a normal access after a transfer died."""
+        with self._transaction() as db:
+            db.execute('DELETE FROM delta_state')
+            db.execute('DELETE FROM delta_extensions')
+        with suppress(OSError):
+            self._delta_stage.unlink()
+
+    def _recover_transfer(self):
+        """Clear residue from a transfer that died, unless one is still running."""
+        handle = self._claim_transfer()
+        if handle is None:
+            return
+        try:
+            self._sweep_transfer()
+        finally:
+            self._release_transfer(handle)
+
+    def _delta_fault(self, fault, *event):
+        """Call the caller's fault hook outside the volume lock.
+
+        Export passes ('after_delta_record', block); import passes just
+        ('before_delta_activate',) as one argument.
+        """
+        if fault is not None:
+            fault(*event)
+
+    def _delta_write(self, sink, data):
+        """Blocking write honoring positive short writes; no progress fails."""
+        total = 0
+        while total < len(data):
+            received = sink.write(data[total:])
+            if type(received) is not int or received <= 0 or received > len(data) - total:
+                raise IOError('delta sink made no progress')
+            total += received
+
+    def export_delta(self, base, target, sink, *, fault=None):
+        """Stream the logical block differences from snapshot base to snapshot target.
+
+        Both snapshots' logical versions are fixed before the first byte leaves
+        the volume, so deleting or recreating either name mid-stream cannot
+        change what is sent. Equality is whole-block content (a hole equals an
+        explicit zero block). Changed non-zero target bodies are read, verified
+        and saved to the volume's staging file while the volume lock is held;
+        the stream is replayed afterwards without holding the lock across
+        ``sink.write``.
+        """
+        self._check_delta_support()
+        with self._transfer():
+            with self._locked():
+                self._recover()
+                self._recover_transfer()
+                with self._transaction() as db:
+                    base_root = self._delta_root(db, base)
+                    target_root = self._delta_root(db, target)
+                    base_map = self._delta_mapping(db, base_root)
+                    target_map = self._delta_mapping(db, target_root)
+                    retired = self._retired(db)
+                    zero_digest = sha256(bytes(self._block_size)).digest()
+                    # Stored digests already name each block's logical content
+                    # (holes hash the zero block), so equality needs no read.
+                    base_digests = [zero_digest if block not in base_map else base_map[block][4]
+                                    for block in range(self._blocks)]
+                    target_digests = [zero_digest if block not in target_map else target_map[block][4]
+                                      for block in range(self._blocks)]
+                    base_id = self._delta_identity_from(
+                        base_digests, self._blocks, self._block_size)
+                    target_id = self._delta_identity_from(
+                        target_digests, self._blocks, self._block_size)
+                    changed = [block for block in range(self._blocks)
+                               if base_digests[block] != target_digests[block]]
+                    if len(changed) > MAX_DELTA_RECORDS:
+                        raise ValueError('delta would carry more than 32 change records')
+                    staged = {}
+                    offset = 0
+                    try:
+                        with self._delta_stage.open('wb') as stage:
+                            for block in changed:
+                                if target_digests[block] == zero_digest:
+                                    staged[block] = None
+                                    continue
+                                row = target_map[block]
+                                body, trusted = self._delta_block(
+                                    row[0], row[2], row[3], row[4], retired)
+                                if not trusted:
+                                    if self._touches_retired(row[0], row[2], retired):
+                                        raise RetiredMedia('extent includes a retired slot')
+                                    raise IOError('corrupt backing extent')
+                                if sha256(body).digest() != target_digests[block]:
+                                    raise IOError('corrupt backing extent')
+                                staged[block] = (offset, target_digests[block])
+                                stage.write(body)
+                                offset += len(body)
+                                del body
+                            stage.flush()
+                            os.fsync(stage.fileno())
+                    except BaseException:
+                        with suppress(OSError):
+                            self._delta_stage.unlink()
+                        raise
+            del base_digests, target_digests
+            digest = sha256()
+
+            def emit(data):
+                digest.update(data)
+                self._delta_write(sink, data)
+
+            try:
+                emit(_DELTA_HEADER.pack(_DELTA_MAGIC, self._blocks, self._block_size,
+                                        len(changed), base_id, target_id))
+                if changed:
+                    with self._delta_stage.open('rb') as stage:
+                        for block in changed:
+                            item = staged[block]
+                            if item is None:
+                                emit(struct.pack('>IB', block, _DELTA_KIND_ZERO))
+                            else:
+                                emit(struct.pack('>IB', block, _DELTA_KIND_BODY))
+                                offset, stored = item
+                                stage.seek(offset)
+                                body = stage.read(self._block_size)
+                                if (len(body) != self._block_size
+                                        or sha256(body).digest() != stored):
+                                    raise IOError('delta staging bytes are unreadable')
+                                emit(body)
+                                del body
+                            self._delta_fault(fault, 'after_delta_record', block)
+                self._delta_write(sink, digest.digest())
+            finally:
+                with suppress(OSError):
+                    self._delta_stage.unlink()
+                body = None
+        return target_id.hex()
+
+    def _delta_read_exact(self, source, size):
+        """Collect exactly size bytes; short reads are honored, EOF is an error.
+
+        A single preallocated buffer keeps the transient footprint bounded even
+        when the source dribbles out one byte per read, and the whole body is
+        only copied once.
+        """
+        buffer = bytearray(size)
+        position = 0
+        while position < size:
+            data = source.read(size - position)
+            if not isinstance(data, bytes):
+                raise IOError('delta source returned a non-bytes read')
+            if not data:
+                raise DeltaFormatError('delta stream ends before its trailer')
+            if len(data) > size - position:
+                raise DeltaFormatError('delta source over-read its record')
+            buffer[position:position + len(data)] = data
+            position += len(data)
+        return bytes(buffer)
+
+    def _delta_receive(self, source):
+        """Collect and checksum a whole stream, staging bodies; no volume lock."""
+        header = self._delta_read_exact(source, _DELTA_HEADER.size)
+        magic, blocks, block_size, count, base_id, target_id = _DELTA_HEADER.unpack(header)
+        if magic != _DELTA_MAGIC:
+            raise DeltaFormatError('delta magic is not COWDLT1')
+        if (blocks != self._blocks or block_size != self._block_size
+                or not self._delta_geometry_ok(blocks, block_size)):
+            raise DeltaFormatError('delta geometry does not match this volume')
+        if count > MAX_DELTA_RECORDS:
+            raise DeltaFormatError('delta carries too many change records')
+        if count * (block_size + _DELTA_RECORD.size) > MAX_DELTA_STAGING:
+            raise DeltaFormatError('delta records exceed the staging budget')
+        zero = bytes(block_size)
+        zero_digest = sha256(zero).digest()
+        digest = sha256(header)
+        records, previous, offsets = [], -1, {}
+        offset = 0
+        stage = self._delta_stage.open('wb')
+        try:
+            with stage:
+                for _ in range(count):
+                    raw = self._delta_read_exact(source, _DELTA_RECORD.size)
+                    digest.update(raw)
+                    block, kind = _DELTA_RECORD.unpack(raw)
+                    if block <= previous:
+                        raise DeltaFormatError('delta block numbers are not strictly ascending')
+                    if block >= self._blocks:
+                        raise DeltaFormatError('delta block number is out of bounds')
+                    previous = block
+                    if kind == _DELTA_KIND_ZERO:
+                        records.append((block, 0, zero_digest))
+                        continue
+                    if kind != _DELTA_KIND_BODY:
+                        raise DeltaFormatError('delta record kind is unknown')
+                    body = self._delta_read_exact(source, block_size)
+                    if body == zero:
+                        raise DeltaFormatError('delta body record is all zeros')
+                    digest.update(body)
+                    body_digest = sha256(body).digest()
+                    stage.write(body)
+                    records.append((block, 1, body_digest))
+                    offsets[body_digest] = offset
+                    offset += block_size
+                    del body
+                trailer = self._delta_read_exact(source, sha256().digest_size)
+                if trailer != digest.digest():
+                    raise DeltaFormatError('delta trailer checksum does not match its bytes')
+                extra = source.read(1)
+                if not isinstance(extra, bytes):
+                    raise IOError('delta source returned a non-bytes read')
+                if extra:
+                    raise DeltaFormatError('delta stream has bytes after its trailer')
+                stage.flush()
+                os.fsync(stage.fileno())
+        except BaseException:
+            with suppress(OSError):
+                self._delta_stage.unlink()
+            raise
+        return {
+            'blocks': blocks, 'block_size': block_size, 'count': count,
+            'base': base_id, 'target': target_id, 'records': records,
+            'zero_digest': zero_digest, 'offsets': offsets}
+
+    def apply_delta(self, source, *, fault=None):
+        """Receive and conditionally activate a delta against the current live.
+
+        The stream is collected and checksummed before any volume lock is held.
+        One locked operation then re-checks the base against the live of that
+        moment (so local writes made during reception count), actually reads
+        every retained local block, decides capacity, syncs all new extents and
+        swaps the live mapping in a single transaction.
+        """
+        self._check_delta_support()
+        with self._transfer():
+            with self._locked():
+                self._recover()
+                self._recover_transfer()
+            try:
+                received = self._delta_receive(source)
+            except BaseException:
+                with suppress(OSError):
+                    self._delta_stage.unlink()
+                raise
+            try:
+                with self._locked():
+                    self._delta_activate(received, fault)
+            except BaseException:
+                # Any failure before the swap leaves the old live view intact;
+                # clear the planned occupancy and staged bytes so a retry and
+                # the next normal access both start clean.
+                self._discard_delta_residue()
+                raise
+            with suppress(OSError):
+                self._delta_stage.unlink()
+        return received['target'].hex()
+
+    def _discard_delta_residue(self):
+        with self._locked():
+            with self._transaction() as db:
+                db.execute('DELETE FROM delta_state')
+                db.execute('DELETE FROM delta_extensions')
+        with suppress(OSError):
+            self._delta_stage.unlink()
+
+    def _delta_activate(self, received, fault):
+        """Validate, allocate, sync and swap; all under the volume lock."""
+        blocks, block_size = received['blocks'], received['block_size']
+        base_id, target_id = received['base'], received['target']
+        records, zero_digest = received['records'], received['zero_digest']
+        offsets = received['offsets']
+        kinds = {block: kind for block, kind, _digest in records}
+        with self._transaction() as db:
+            live_map = self._delta_mapping(db, 'live')
+            retired = self._retired(db)
+        # The baseline identity covers every current live block. Blocks the
+        # delta replaces may use their stored digest without a read; every
+        # retained block must additionally be readable for real, not merely
+        # carry a stored digest, and then contributes what was actually read.
+        digests = []
+        for block in range(blocks):
+            row = live_map.get(block)
+            if row is None:
+                digests.append(zero_digest)
+            elif block in kinds:
+                digests.append(row[4])
+            else:
+                start, span, length, packed, stored = row
+                if self._touches_retired(start, length, retired):
+                    raise RetiredMedia('extent includes a retired slot')
+                body = self._read_verified(start, length, packed, stored)
+                if body is None:
+                    raise DeltaFormatError('delta inherits an unreadable live block')
+                digests.append(sha256(body).digest())
+                del body
+        current_id = self._delta_identity_from(digests, blocks, block_size)
+        if current_id != base_id:
+            raise DeltaBaseMismatch(current_id.hex())
+        # Refuse any record that leaves the logical content alone, then check
+        # the received records really describe the promised target.
+        for block, kind, digest in records:
+            if digests[block] == digest:
+                raise DeltaFormatError('delta carries a record that changes nothing')
+            digests[block] = digest
+        if self._delta_identity_from(digests, blocks, block_size) != target_id:
+            raise DeltaFormatError('delta target identity does not match its records')
+        # Encode each new body like write() (compress when it helps) and plan
+        # every extent before touching an image byte, reading staging one block
+        # at a time so at most one body (plus its compressed form) is in memory.
+        encoded = []
+        with self._delta_stage.open('rb') as stage:
+            for block, kind, digest in records:
+                if kind == 0:
+                    encoded.append([block, 'zero'])
+                    continue
+                stage.seek(offsets[digest])
+                body = stage.read(block_size)
+                if len(body) != block_size or sha256(body).digest() != digest:
+                    raise IOError('delta staging bytes are unreadable')
+                compressed = zlib.compress(body)
+                packed = len(compressed) < block_size
+                length = len(compressed) if packed else block_size
+                span = (length + self._slot_size - 1) // self._slot_size
+                encoded.append([block, 'body', span, digest, packed, length, offsets[digest]])
+                del body, compressed
+        with self._transaction() as db:
+            free_runs = list(self._free_runs(
+                self._extents(db), self._reservations(db), retired))
+        placement = self._pack(
+            [('delta', entry[0], entry[2]) for entry in encoded if entry[1] == 'body'],
+            free_runs)
+        if placement is None:
+            raise NoSpace('no free run arrangement can hold the delta extents')
+        for entry in encoded:
+            if entry[1] == 'body':
+                entry.append(placement[entry[0]])
+        if any(entry[1] == 'body' for entry in encoded):
+            # Record the planned occupancy before any image byte moves, so a
+            # process that dies mid-sync leaves the extension view for recovery.
+            with self._transaction() as db:
+                db.execute('DELETE FROM delta_extensions')
+                db.executemany('INSERT INTO delta_extensions VALUES (?,?)',
+                               ((entry[7], entry[2]) for entry in encoded
+                                if entry[1] == 'body'))
+                db.execute('INSERT OR REPLACE INTO delta_state VALUES (1, ?)',
+                           (json.dumps({'base': base_id.hex(),
+                                        'target': target_id.hex()}),))
+            # Sync every new extent before anything references it; then, and
+            # only once the bytes are durable, the single mapping swap may
+            # happen below in one transaction.
+            self._delta_sync(encoded)
+            self._delta_fault(fault, 'before_delta_activate')
+        self._delta_publish(encoded)
+
+    def _delta_sync(self, encoded):
+        with self._delta_stage.open('rb') as stage, self.image.open('r+b') as file:
+            for entry in encoded:
+                if entry[1] != 'body':
+                    continue
+                _block, _kind, _span, _digest, packed, length, offset, start = entry
+                stage.seek(offset)
+                body = stage.read(self._block_size)
+                if packed:
+                    data = zlib.compress(body)
+                    if len(data) != length:
+                        raise IOError('delta staging bytes changed while syncing')
+                else:
+                    data = body
+                file.seek(start * self._slot_size)
+                file.write(data)
+                del body, data
+            file.flush()
+            os.fsync(file.fileno())
+
+    def _delta_publish(self, encoded):
+        with self._transaction() as db:
+            for entry in encoded:
+                block, kind = entry[0], entry[1]
+                if kind == 'zero':
+                    db.execute("DELETE FROM mapping WHERE root = 'live' AND logical = ?",
+                               (block,))
+                    continue
+                _block, _kind, span, digest, packed, length, _offset, start = entry
+                db.execute("REPLACE INTO mapping VALUES ('live',?,?,?,?,?,?)",
+                           (block, start, span, length, int(packed), digest))
+            db.execute('DELETE FROM delta_state')
+            db.execute('DELETE FROM delta_extensions')
 
     def _allocate(self, db, span, retired):
         for start, length in self._free_runs(self._extents(db), self._reservations(db), retired):
             if length >= span:
                 return start
         raise NoSpace(f'no contiguous run of {span} slots')
+
+    def _check_delta_support(self):
+        if (self._blocks > MAX_DELTA_BLOCKS or self._slots > MAX_DELTA_SLOTS
+                or self._block_size > MAX_DELTA_BLOCK_SIZE):
+            raise ValueError('volume geometry exceeds delta transfer support')
+
+    @staticmethod
+    def _delta_geometry_ok(blocks, block_size):
+        return (type(blocks) is int and 0 < blocks <= MAX_DELTA_BLOCKS
+                and type(block_size) is int and 0 < block_size <= MAX_DELTA_BLOCK_SIZE)
+
+    def _delta_root(self, db, name):
+        """Resolve a read-only snapshot participating in an export."""
+        if (not isinstance(name, str) or not _ROOT_NAME.fullmatch(name)
+                or name == 'live' or name.startswith(_BASE_PREFIX)
+                or name.startswith(_TRIAL_PREFIX)):
+            raise ValueError('invalid snapshot name')
+        kind = self._require_user_root(db, name)
+        if kind != 'snapshot':
+            raise ValueError('delta export requires read-only snapshot names')
+        return name
+
+    def _delta_mapping(self, db, root):
+        return {block: (start, span, length, packed, digest)
+                for block, start, span, length, packed, digest in db.execute(
+                    'SELECT logical, start, span, length, packed, digest FROM mapping '
+                    'WHERE root = ? ORDER BY logical', (root,))}
+
+    def _delta_block(self, start, length, packed, digest, retired):
+        """Decode and verify one mapped block; returns (body or None, trusted)."""
+        if self._touches_retired(start, length, retired):
+            return None, False
+        body = self._read_verified(start, length, packed, digest)
+        return body, body is not None
+
+    @staticmethod
+    def _zero_digest(block_size, cache):
+        digest = cache.get(block_size)
+        if digest is None:
+            digest = cache[block_size] = sha256(bytes(block_size)).digest()
+        return digest
+
+    def _delta_identity_from(self, digests, blocks, block_size):
+        return sha256(struct.pack('>II', blocks, block_size) + b''.join(digests)).digest()
 
     def write(self, block, body, *, root='live'):
         self._block(block)
@@ -287,6 +807,7 @@ class Volume:
         span = (len(data) + self._slot_size - 1) // self._slot_size
         with self._locked():
             self._recover()
+            self._recover_transfer()
             with self._transaction() as db:
                 if root != 'live':
                     self._check_fork_support()
@@ -316,6 +837,7 @@ class Volume:
             self._check_fork_support()
         with self._locked():
             self._recover()
+            self._recover_transfer()
             with self._transaction() as db:
                 kind = self._require_user_root(db, root)
                 lookup_roots = (
@@ -348,6 +870,7 @@ class Volume:
             raise ValueError('invalid snapshot name')
         with self._locked():
             self._recover()
+            self._recover_transfer()
             with self._transaction() as db:
                 if db.execute('SELECT 1 FROM roots WHERE name = ?', (name,)).fetchone() is not None:
                     raise ValueError('root name is already in use')
@@ -359,6 +882,7 @@ class Volume:
             raise ValueError('invalid snapshot name')
         with self._locked():
             self._recover()
+            self._recover_transfer()
             with self._transaction() as db:
                 row = db.execute('SELECT kind FROM roots WHERE name = ?', (name,)).fetchone()
                 if row is None:
@@ -376,6 +900,7 @@ class Volume:
             raise KeyError(base)
         with self._locked():
             self._recover()
+            self._recover_transfer()
             with self._transaction() as db:
                 if db.execute('SELECT 1 FROM roots WHERE name = ?', (name,)).fetchone() is not None:
                     raise ValueError('root name is already in use')
@@ -398,6 +923,7 @@ class Volume:
         self._check_fork_support()
         with self._locked():
             self._recover()
+            self._recover_transfer()
             with self._transaction() as db:
                 self._require_fork(db, name)
                 db.execute('DELETE FROM roots WHERE name IN (?, ?, ?)',
@@ -409,6 +935,7 @@ class Volume:
         self._block(block)
         with self._locked():
             self._recover()
+            self._recover_transfer()
             with self._transaction() as db:
                 self._require_fork(db, name)
                 row = self._mapping_row(db, self._base_root(name), block)
@@ -577,6 +1104,7 @@ class Volume:
         self._check_fork_support()
         with self._locked():
             self._recover()
+            self._recover_transfer()
             with self._transaction() as db:
                 self._require_fork(db, name)
             base_root, trial_root = self._base_root(name), self._trial_root(name)
@@ -694,6 +1222,7 @@ class Volume:
             raise ValueError('retire_slots requires distinct slot numbers')
         with self._locked():
             self._recover()
+            self._recover_transfer()
             with self._transaction() as db:
                 db.executemany('INSERT OR IGNORE INTO retired_slots VALUES (?)',
                                ((slot,) for slot in slots))
@@ -703,6 +1232,7 @@ class Volume:
         self._check_media_support()
         with self._locked():
             self._recover()
+            self._recover_transfer()
             with self._transaction() as db:
                 return tuple(slot for (slot,) in
                              db.execute('SELECT slot FROM retired_slots ORDER BY slot'))
@@ -718,6 +1248,7 @@ class Volume:
             raise ValueError('invalid move limit')
         with self._locked():
             self._recover()
+            self._recover_transfer()
             with self._transaction() as db:
                 row = db.execute('SELECT start, slots FROM reservations WHERE name = ?', (name,)).fetchone()
                 if row is not None:
@@ -889,6 +1420,7 @@ class Volume:
         self._check_reservable()
         with self._locked():
             self._recover()
+            self._recover_transfer()
             with self._transaction() as db:
                 row = db.execute('SELECT start, slots FROM reservations WHERE name = ?', (name,)).fetchone()
                 if row is None:
@@ -900,6 +1432,7 @@ class Volume:
         self._check_reservable()
         with self._locked():
             self._recover()
+            self._recover_transfer()
             with self._transaction() as db:
                 if not db.execute('DELETE FROM reservations WHERE name = ?', (name,)).rowcount:
                     raise KeyError(name)
@@ -909,6 +1442,7 @@ class Volume:
         self._check_reservable()
         with self._locked():
             self._recover()
+            self._recover_transfer()
             with self._transaction() as db:
                 row = db.execute('SELECT start, slots FROM reservations WHERE name = ?', (name,)).fetchone()
                 if row is None:
@@ -1032,6 +1566,7 @@ class Volume:
 
         with self._locked():
             self._recover()
+            self._recover_transfer()
             # Phase 1: validate everything and resolve trusted sources, writing nothing.
             with self._transaction() as db:
                 retired = self._retired(db)
