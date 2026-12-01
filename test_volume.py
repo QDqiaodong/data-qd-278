@@ -1,18 +1,21 @@
 import ast
 import os
+import sqlite3
 import subprocess
 import sys
 import unittest
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from demo import GEOMETRY, fragmented
-from volume import NoSpace, RetiredMedia, Volume
+from volume import ForkConflict, NoSpace, RetiredMedia, Volume
 
 
 PROJECT = os.path.dirname(os.path.abspath(__file__))
 
 FRAGMENTED_GEOMETRY = dict(blocks=6, block_size=32, slot_size=16, slots=14)
+FORK_GEOMETRY = dict(blocks=4096, block_size=32, slot_size=16, slots=11)
 
 
 def U(seed):
@@ -653,6 +656,364 @@ class MediaRetirementTests(unittest.TestCase):
             self.assertEqual(reopened.read(0), b'Q' * 32)
             self.assertEqual(reopened.read(2), b'R' * 32)
             self.assertEqual(reopened.read(3), body_b)
+
+
+def fork_body(seed):
+    """Incompressible 32-byte body: occupies two 16-byte slots."""
+    return bytes((seed * 13 + i * 7) % 256 for i in range(32))
+
+
+def build_publish_volume(folder):
+    """The full 11-slot acceptance layout (slot 0 reserved as a 1-slot pin).
+
+    Slots: 1-2 block 0, 3-4 block 1, 5-6 fork trial block 0, 7 fork trial
+    block 1 (one-slot compressed), 8-9 the live overwrite of block 0, 10 the
+    live write of the former hole block 2. Snapshot 'old' survives; the fork's
+    base snapshot 'base' is deleted while its pinned baseline must remain.
+    """
+    volume = Volume(folder, **FORK_GEOMETRY)
+    volume.reserve('pin', 1, move_limit=0)
+    volume.write(0, fork_body(1))
+    volume.write(1, fork_body(2))
+    volume.snapshot('old')
+    volume.snapshot('base')
+    volume.fork('fix', base='base')
+    head_changed = bytearray(fork_body(1))
+    head_changed[0] = 0xEE
+    volume.write(0, bytes(head_changed), root='fix')
+    fork_block1 = bytes((0x5A,)) * 32
+    volume.write(1, fork_block1, root='fix')
+    tail_changed = bytearray(fork_body(1))
+    tail_changed[31] = 0xDD
+    volume.write(0, bytes(tail_changed))
+    live_block2 = bytes((0x77,)) * 32
+    volume.write(2, live_block2)
+    volume.drop('base')
+    return volume, fork_block1, live_block2
+
+
+CRASH_PUBLISH_SCRIPT = '''
+import os, sys
+sys.path.insert(0, sys.argv[1])
+from volume import Volume
+folder, point = sys.argv[2], sys.argv[3]
+volume = Volume(folder, blocks=4096, block_size=32, slot_size=16, slots=11)
+def fault(event):
+    if event == point:
+        os._exit(0)
+volume.publish_fork('fix', fault=fault)
+raise SystemExit('fault callback did not fire')
+'''
+
+
+class ForkTests(unittest.TestCase):
+    def test_publish_merges_head_and_tail_and_pins_survive(self):
+        with TemporaryDirectory() as tmp:
+            volume, fork_block1, live_block2 = build_publish_volume(tmp)
+            self.assertEqual(volume.layout(),
+                             ((1, 2), (3, 2), (5, 2), (7, 1), (8, 2), (10, 1)))
+            # The deleted base snapshot still pins the fork's baseline view.
+            self.assertEqual(volume.read(0, root='old'), fork_body(1))
+            with self.assertRaises(KeyError):
+                volume.read(0, root='base')
+            self.assertEqual(volume.read(0, root='fix')[0], 0xEE)
+            self.assertEqual(volume.read(1, root='fix'), fork_block1)
+            volume.publish_fork('fix')
+            merged = volume.read(0)
+            self.assertEqual(merged[0], 0xEE)
+            self.assertEqual(merged[31], 0xDD)
+            self.assertEqual(merged[1:31], fork_body(1)[1:31])
+            self.assertEqual(volume.read(1), fork_block1)
+            self.assertEqual(volume.read(2), live_block2)
+            self.assertEqual(volume.reservation('pin'), (0, 1))
+            self.assertEqual(volume.read(0, root='old'), fork_body(1))
+            self.assertEqual(volume.image.stat().st_size, 11 * 16)
+            with self.assertRaises(KeyError):
+                volume.read(0, root='fix')
+            with self.assertRaises(KeyError):
+                volume.publish_fork('fix')
+            # Trial-only slots 5-6 are released once the fork is consumed.
+            self.assertEqual(volume.layout(), ((1, 2), (3, 2), (7, 1), (8, 2), (10, 1)))
+
+    def test_watch_precondition_conflicts_and_leaves_everything_untouched(self):
+        with TemporaryDirectory() as tmp:
+            volume, _, _ = build_publish_volume(tmp)
+            self.assertEqual(volume.watch_fork('fix', 2), bytes(32))
+            image_before = volume.image.read_bytes()
+            with self.assertRaises(ForkConflict) as caught:
+                volume.publish_fork('fix')
+            self.assertEqual(caught.exception.blocks, (2,))
+            self.assertIsInstance(caught.exception, ValueError)
+            self.assertEqual(volume.image.read_bytes(), image_before)
+            # Fork, preconditions, trial content and live all remain in place.
+            self.assertEqual(volume.read(0, root='fix')[0], 0xEE)
+            self.assertEqual(volume.read(0)[31], 0xDD)
+            self.assertEqual(volume.read(1, root='fix'), bytes((0x5A,)) * 32)
+            self.assertEqual(volume.watch_fork('fix', 2), bytes(32))
+
+    def test_same_byte_rewritten_differently_conflicts_even_when_watched(self):
+        with TemporaryDirectory() as tmp:
+            volume = Volume(tmp, blocks=4096, block_size=32, slot_size=16, slots=13)
+            volume.reserve('pin', 1, move_limit=0)
+            volume.write(0, fork_body(1))
+            volume.snapshot('base')
+            volume.fork('fix', base='base')
+            fork_value = bytearray(fork_body(1))
+            fork_value[0] = 0xEE
+            live_value = bytearray(fork_body(1))
+            live_value[0] = 0xDD
+            volume.write(0, bytes(fork_value), root='fix')
+            volume.write(0, bytes(live_value))
+            volume.drop('base')
+            image_before = volume.image.read_bytes()
+            with self.assertRaises(ForkConflict) as caught:
+                volume.publish_fork('fix')
+            self.assertEqual(caught.exception.blocks, (0,))
+            self.assertEqual(volume.image.read_bytes(), image_before)
+            volume.watch_fork('fix', 3)
+            with self.assertRaises(ForkConflict) as caught:
+                volume.publish_fork('fix')
+            self.assertEqual(caught.exception.blocks, (0,))
+            self.assertEqual(volume.image.read_bytes(), image_before)
+            self.assertEqual(volume.read(0, root='fix')[0], 0xEE)
+            self.assertEqual(volume.read(0)[0], 0xDD)
+
+    def test_extra_snapshot_makes_full_volume_publish_raise_nospace(self):
+        with TemporaryDirectory() as tmp:
+            volume, _, _ = build_publish_volume(tmp)
+            volume.snapshot('extra')
+            image_before = volume.image.read_bytes()
+            with self.assertRaises(NoSpace):
+                volume.publish_fork('fix')
+            self.assertEqual(volume.image.read_bytes(), image_before)
+            self.assertEqual(volume.read(0, root='fix')[0], 0xEE)
+            volume.drop('extra')
+            volume.publish_fork('fix')
+            merged = volume.read(0)
+            self.assertEqual((merged[0], merged[31]), (0xEE, 0xDD))
+            self.assertEqual(volume.read(1), bytes((0x5A,)) * 32)
+            self.assertEqual(volume.read(2), bytes((0x77,)) * 32)
+            self.assertEqual(volume.reservation('pin'), (0, 1))
+
+    def test_fork_validation_names_bases_and_limits(self):
+        with TemporaryDirectory() as tmp:
+            volume = Volume(tmp, blocks=4096, block_size=32, slot_size=16, slots=64)
+            for bad in ('', 'x' * 65, 'has space', 'a/b', '雪', None, 7, 'live'):
+                with self.assertRaises(ValueError):
+                    volume.fork(bad)
+            volume.fork('f1')
+            volume.snapshot('s1')
+            with self.assertRaises(ValueError):
+                volume.fork('f1')
+            with self.assertRaises(ValueError):
+                volume.fork('f2', base='f1')
+            with self.assertRaises(KeyError):
+                volume.fork('f2', base='missing')
+            with self.assertRaises(ValueError):
+                volume.write(0, bytes(32), root='s1')
+            with self.assertRaises(ValueError):
+                volume.drop('f1')
+            with self.assertRaises(ValueError):
+                volume.discard_fork('s1')
+            with self.assertRaises(KeyError):
+                volume.discard_fork('missing')
+            with self.assertRaises(KeyError):
+                volume.read(0, root='missing')
+            with self.assertRaises(KeyError):
+                volume.watch_fork('missing', 0)
+            with self.assertRaises(ValueError):
+                volume.watch_fork('s1', 0)
+            volume.discard_fork('f1')
+
+        with TemporaryDirectory() as tmp:
+            # A roomy volume binds the per-fork counts rather than free space.
+            volume = Volume(tmp, blocks=4096, block_size=32, slot_size=16, slots=256)
+            for index in range(8):
+                volume.fork(f'k{index}')
+            with self.assertRaises(ValueError):
+                volume.fork('k9')
+            for index in range(8):
+                for block in range(8):
+                    volume.write(block, bytes((index,)) * 32, root=f'k{index}')
+            with self.assertRaises(ValueError):
+                volume.write(8, bytes(32), root='k0')
+            volume.write(0, bytes((9,)) * 32, root='k0')  # repeat still allowed
+            for block in range(100, 108):
+                volume.watch_fork('k0', block)
+            with self.assertRaises(ValueError):
+                volume.watch_fork('k0', 200)
+            self.assertEqual(volume.watch_fork('k0', 100), bytes(32))
+
+    def test_fork_geometry_gate_and_reopening_preserves_branch(self):
+        with TemporaryDirectory() as tmp:
+            too_wide = Volume(tmp, blocks=1, block_size=32, slot_size=16, slots=513)
+            for call in (lambda: too_wide.fork('f'),
+                         lambda: too_wide.discard_fork('f'),
+                         lambda: too_wide.watch_fork('f', 0),
+                         lambda: too_wide.publish_fork('f'),
+                         lambda: too_wide.write(0, bytes(32), root='f'),
+                         lambda: too_wide.read(0, root='f')):
+                with self.assertRaises(ValueError):
+                    call()
+        with TemporaryDirectory() as tmp:
+            Volume(tmp, blocks=4097, block_size=32, slot_size=16, slots=4)
+            volume = Volume(tmp, blocks=4097, block_size=32, slot_size=16, slots=4)
+            with self.assertRaises(ValueError):
+                volume.fork('f')
+        with TemporaryDirectory() as tmp:
+            volume, fork_block1, _ = build_publish_volume(tmp)
+            volume.watch_fork('fix', 3)
+            reopened = Volume(tmp, **FORK_GEOMETRY)
+            self.assertEqual(reopened.read(0, root='fix')[0], 0xEE)
+            self.assertEqual(reopened.read(1, root='fix'), fork_block1)
+            self.assertEqual(reopened.read(2, root='fix'), bytes(32))
+            self.assertEqual(reopened.watch_fork('fix', 3), bytes(32))
+
+    def _crash_publish(self, tmp, point):
+        log = os.path.join(tmp, 'faults.log')
+        result = subprocess.run(
+            [sys.executable, '-I', '-c', CRASH_PUBLISH_SCRIPT, PROJECT, tmp, point],
+            capture_output=True, text=True)
+        self.assertEqual(result.stderr, '', result.stderr)
+        self.assertEqual(result.returncode, 0)
+        return log
+
+    def test_crash_before_publish_keeps_old_view_and_retries_cleanly(self):
+        with TemporaryDirectory() as tmp:
+            opened, fork_block1, live_block2 = build_publish_volume(tmp)
+            self._crash_publish(tmp, 'before_fork_publish')
+            # The instance that was already open before the crash recovers too.
+            self.assertEqual(opened.read(0)[0], fork_body(1)[0])
+            self.assertEqual(opened.read(0)[31], 0xDD)
+            self.assertEqual(opened.read(0, root='fix')[0], 0xEE)
+            self.assertEqual(opened.read(1), fork_body(2))
+            reopened = Volume(tmp, **FORK_GEOMETRY)
+            self.assertEqual(reopened.read(0)[0], fork_body(1)[0])
+            self.assertEqual(reopened.read(0, root='fix')[0], 0xEE)
+            self.assertEqual(reopened.image.stat().st_size, 11 * 16)
+            staging = Path(tmp) / 'volume.publish'
+            self.assertFalse(staging.exists() and staging.stat().st_size > 32)
+            reopened.publish_fork('fix')
+            merged = reopened.read(0)
+            self.assertEqual((merged[0], merged[31]), (0xEE, 0xDD))
+            self.assertEqual(reopened.read(1), fork_block1)
+            self.assertEqual(reopened.read(2), live_block2)
+            self.assertEqual(reopened.reservation('pin'), (0, 1))
+            self.assertEqual(reopened.read(0, root='old'), fork_body(1))
+
+    def test_crash_after_publish_keeps_new_view_and_consumes_fork(self):
+        with TemporaryDirectory() as tmp:
+            opened, fork_block1, live_block2 = build_publish_volume(tmp)
+            self._crash_publish(tmp, 'after_fork_publish')
+            self.assertEqual((opened.read(0)[0], opened.read(0)[31]), (0xEE, 0xDD))
+            self.assertEqual(opened.read(1), fork_block1)
+            reopened = Volume(tmp, **FORK_GEOMETRY)
+            self.assertEqual((reopened.read(0)[0], reopened.read(0)[31]), (0xEE, 0xDD))
+            self.assertEqual(reopened.read(1), fork_block1)
+            self.assertEqual(reopened.read(2), live_block2)
+            with self.assertRaises(KeyError):
+                reopened.publish_fork('fix')
+            self.assertEqual(reopened.image.stat().st_size, 11 * 16)
+            self.assertFalse((Path(tmp) / 'volume.publish').exists())
+            self.assertEqual(reopened.reservation('pin'), (0, 1))
+            self.assertEqual(reopened.read(0, root='old'), fork_body(1))
+
+    def test_trial_write_cap_rejects_before_touching_the_image(self):
+        with TemporaryDirectory() as tmp:
+            volume = Volume(tmp, blocks=4096, block_size=32, slot_size=16, slots=128)
+            volume.fork('f')
+            for block in range(8):
+                volume.write(block, bytes((block,)) * 32, root='f')
+            before = volume.image.read_bytes()
+            with self.assertRaises(ValueError):
+                volume.write(8, bytes(32), root='f')
+            self.assertEqual(volume.image.read_bytes(), before)
+            # Re-writing an existing trial block still succeeds and stays clean.
+            volume.write(0, bytes((255,)) * 32, root='f')
+            self.assertEqual(volume.read(0, root='f'), bytes((255,)) * 32)
+
+    def test_empty_fork_publishes_without_touching_live_or_slots(self):
+        with TemporaryDirectory() as tmp:
+            volume = Volume(tmp, blocks=16, block_size=32, slot_size=16, slots=8)
+            volume.write(0, fork_body(1))
+            volume.snapshot('base')
+            volume.fork('empty', base='base')
+            volume.drop('base')
+            before = volume.image.read_bytes()
+            self.assertEqual(volume.layout(), ((0, 2),))
+            volume.publish_fork('empty')
+            self.assertEqual(volume.image.read_bytes(), before)
+            # No trial extents existed; the hidden baseline shared live's extent.
+            self.assertEqual(volume.layout(), ((0, 2),))
+            self.assertEqual(volume.read(0), fork_body(1))
+            with self.assertRaises(KeyError):
+                volume.read(0, root='empty')
+            self.assertFalse((Path(tmp) / 'volume.publish').exists())
+
+    def test_repeated_trial_write_keeps_one_slot_and_compressed_publish_shares(self):
+        with TemporaryDirectory() as tmp:
+            volume = Volume(tmp, blocks=16, block_size=32, slot_size=16, slots=12)
+            volume.write(0, fork_body(1))
+            volume.fork('f')
+            volume.write(0, bytes((1,)) * 32, root='f')   # compressed: one slot
+            self.assertEqual(volume.layout(), ((0, 2), (2, 1)))
+            volume.write(0, bytes((2,)) * 32, root='f')   # overwrite: old trial slot frees
+            self.assertEqual(volume.layout(), ((0, 2), (3, 1)))
+            volume.publish_fork('f')
+            self.assertEqual(volume.read(0), bytes((2,)) * 32)
+            # Both the old two-slot live extent and the overwritten first trial
+            # extent lose their references; only the shared compressed extent stays.
+            self.assertEqual(volume.layout(), ((3, 1),))
+
+    def test_publish_uses_free_run_when_live_extent_is_shared(self):
+        with TemporaryDirectory() as tmp:
+            volume = Volume(tmp, blocks=16, block_size=32, slot_size=16, slots=10)
+            volume.write(0, fork_body(1))
+            volume.snapshot('keep')                        # pins the live extent
+            volume.fork('f')
+            changed = bytearray(fork_body(1))
+            changed[0] = 0x42
+            volume.write(0, bytes(changed), root='f')
+            image_before = volume.image.read_bytes()
+            volume.publish_fork('f')
+            # Live repoints onto the free-run trial extent; image bytes already
+            # held that encoding, while the snapshot keeps its own slots 0-1.
+            self.assertEqual(volume.read(0), bytes(changed))
+            self.assertEqual(volume.read(0, root='keep'), fork_body(1))
+            self.assertEqual(volume.image.read_bytes(), image_before)
+            live_start = None
+            with closing(sqlite3.connect(volume._metadata)) as db:
+                live_start = db.execute(
+                    "SELECT start FROM mapping WHERE root = 'live' AND logical = 0").fetchone()[0]
+            self.assertEqual(live_start, 2)
+            self.assertEqual(volume.layout(), ((0, 2), (2, 2)))
+
+    def test_conflict_then_recovery_then_successful_publish(self):
+        with TemporaryDirectory() as tmp:
+            # Roomy layout: a precondition conflict is still raised, then a
+            # follow-up fork gets free slots once the conflicted fork is gone.
+            volume = Volume(tmp, blocks=4096, block_size=32, slot_size=16, slots=16)
+            volume.write(0, fork_body(1))
+            volume.write(2, bytes((0x77,)) * 32)
+            volume.snapshot('base')
+            volume.fork('fix', base='base')
+            volume.write(0, bytes((0xEE,)) + fork_body(1)[1:], root='fix')
+            volume.watch_fork('fix', 2)
+            live_two = bytearray(bytes((0x77,)) * 32)
+            live_two[0] = 0x12
+            volume.write(2, bytes(live_two))
+            volume.drop('base')
+            with self.assertRaises(ForkConflict) as caught:
+                volume.publish_fork('fix')
+            self.assertEqual(caught.exception.blocks, (2,))
+            volume.discard_fork('fix')
+            volume.snapshot('now')
+            volume.fork('retry', base='now')
+            volume.write(1, bytes((0x33,)) * 32, root='retry')
+            volume.drop('now')
+            volume.publish_fork('retry')
+            self.assertEqual(volume.read(1), bytes((0x33,)) * 32)
+            self.assertEqual(volume.read(2), bytes(live_two))
 
 
 if __name__ == '__main__':

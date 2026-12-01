@@ -40,6 +40,43 @@ volume.write_reserved('batch', [(1, b'F' * 32), (2, bytes(range(32)))])
 # calls: the reservation is still there until the batch is published.
 ```
 
+## Writable forks and conditional publishing
+
+`fork(name, *, base='live')` opens a writable branch pinned to the current `live` or to a read-only snapshot. Names share the root namespace and follow the reservation name rules; `live` is reserved. The fork fixes its baseline at creation time: later `live` writes, or deletion of the base snapshot, never change the unmodified blocks the fork sees or the baseline used when publishing — the branch holds its own baseline references and needs no extra image slot to create. At most eight forks may exist at once; each fork may trial-write eight distinct blocks and register eight distinct read preconditions. These entry points support volumes of at most 512 image slots, 1 MiB logical blocks and 4096 logical blocks. Older volumes open as before; the limits only gate the fork entries.
+
+`write(block, body, root=name)` trial-writes a block on the fork using the same whole-block validation, compression and healthy-space copy-on-write contract as an ordinary `write`; writing an existing read-only snapshot is a `ValueError` and an unknown root is a `KeyError`. Re-writing a block already trialled does not consume another slot of the eight-block allowance. `read(block, root=name)` returns the fork's current value (its trial write, else the fixed baseline, else a hole), never a later `live` value. `discard_fork(name)` abandons the branch and releases both its trial extents and its baseline references; `drop` still removes only read-only snapshots and rejects fork names. Forks and baselines survive reopenings, while existing reservations still fulfill only `live` writes.
+
+`watch_fork(name, block)` returns the block's **fixed baseline** even when the block was trial-written, and registers a read precondition: publishing requires the whole logical content of that `live` block to still equal the baseline (a hole is a full block of zeros). Repeating a watch on the same block returns the same value and uses one slot of the allowance; a failed read raises the ordinary read error and registers nothing.
+
+`publish_fork(name, *, fault=None)` checks every precondition, merges every trial block and consumes the fork in one publish, leaving every other `live` block at its current value. Per trial block the bytes are compared three ways against the fixed baseline, the fork value and the current `live`: bytes the fork never changed keep their `live` value, bytes the fork changed (including bytes both sides changed to the same value) take the new value, and a baseline byte that the two sides changed to different values is a conflict. A watched block conflicts whenever its whole `live` content differs from the baseline, even if the byte changes could otherwise merge. Judgements use logical content, so equal rewrites or physical extent moves never conflict. If any readable data shows a conflict the call raises `ForkConflict` (a `ValueError` subclass) whose `.blocks` is the ascending, deduplicated tuple of conflicting logical blocks; the fork, preconditions, image bytes, `live`, snapshots and reservations are all left exactly as they were, so the maintainer can refresh its inputs and retry.
+
+Slot pressure cannot leak a half-published group. A merged result equal to a verified version of the same block may keep or share that mapping at zero slot cost. Otherwise the result is encoded like a `write` and placed in a run that was healthy, unoccupied and unreserved when the publish began; one publish may additionally reuse, for at most a single block, the `live` extent it is replacing — only when nothing else (no snapshot, fork or fixed baseline) references it, it is healthy, and the new encoding fits its width. If no arrangement fits the whole batch the call raises `NoSpace` without changing anything, distinct from the read/write/sync errors that surface as `IOError`/`RetiredMedia`. The image length never changes; the only extra durable staging is at most one logical block, held in `volume.publish` (or the existing staging slot). A process exiting after the new bytes are durable but before the decision takes effect is reopened to the old view with the original fork still publishable — reissue the identical call; an exit after the durable decision reopens to the fully published group, and publishing the consumed name again raises `KeyError`.
+
+```python
+from volume import ForkConflict, NoSpace, Volume
+
+volume = Volume(folder, blocks=4096, block_size=32, slot_size=16, slots=11)
+volume.write(0, block_zero)
+volume.snapshot('base')
+volume.fork('fix', base='base')          # pinned even if 'base' is dropped later
+volume.write(0, trial_zero, root='fix')  # trial changes use ordinary COW slots
+volume.watch_fork('fix', 2)              # publish only if live block 2 is unchanged
+
+try:
+    volume.publish_fork('fix')
+except ForkConflict as conflict:
+    print('conflicting blocks:', conflict.blocks)
+    # Nothing was published: inspect the conflicts, discard or keep the fork,
+    # and retry once the foreground traffic and baseline are reconciled.
+except NoSpace:
+    # Free a reference (drop a snapshot / finish a reservation) and reissue;
+    # image, live and the fork are all unchanged, so the same call is valid.
+    pass
+# After a crash at either fault point, reopen and call publish_fork('fix')
+# again: an undecided publish resumes the old view, a decided one resumes the
+# fully merged live with the fork already consumed.
+```
+
 ## Retiring bad media and rebuilding it
 
 A media alert names physical slots inside `volume.img` (zero-based, one slot per `slot_size` bytes). `retire_slots(slots)` records 1–512 distinct slots as permanently bad. The record lives in the SQLite metadata, so it survives reopenings and the process being killed; re-reporting an already retired slot is harmless, and the image bytes, mappings and snapshots are never deleted. `retired_slots()` returns the ascending tuple of retired slots.
