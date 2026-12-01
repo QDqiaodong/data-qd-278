@@ -40,6 +40,57 @@ volume.write_reserved('batch', [(1, b'F' * 32), (2, bytes(range(32)))])
 # calls: the reservation is still there until the batch is published.
 ```
 
+## Retiring bad media and rebuilding it
+
+A media alert names physical slots inside `volume.img` (zero-based, one slot per `slot_size` bytes). `retire_slots(slots)` records 1–512 distinct slots as permanently bad. The record lives in the SQLite metadata, so it survives reopenings and the process being killed; re-reporting an already retired slot is harmless, and the image bytes, mappings and snapshots are never deleted. `retired_slots()` returns the ascending tuple of retired slots.
+
+Retirement isolates rather than erases. Any mapped extent touching a retired slot raises `RetiredMedia` (an `IOError` subclass) when read through **any** root, including snapshots whose bytes still verify, while hole reads still return zeros and healthy extents keep their ordinary digest checks. Plain `write`, defragmentation and reservations can never land on a retired slot: retired slots, and extents that touch one, act as boundaries that `reserve` cannot cross or move across. A reservation that overlaps a retired slot keeps its reported coordinates and can still be cancelled, and a same-name same-size `reserve` still returns it, but `write_reserved` raises `RetiredMedia` even when the batch would only touch the healthy part. A plain `write` can still remap the live block onto a healthy run; snapshot references stay retired until rebuilt.
+
+`rebuild_media(extents, reservations, *, replacements=None, new_slot_limit, fault=None)` repairs whole physical extents for every root and logical block referencing them, and relocates damaged reservations to healthy runs of the same width. `extents` (at most 8) are current extent starts and `reservations` (at most 4) are reservation names; every selected item must currently touch a retired slot. Each damaged extent needs a trusted source: another physical extent holding the same content whose actual bytes are read and fully decoded (the damaged extent's own other references do not count), or a complete `replacements` body keyed by the extent start whose digest must match the stored one. Verified in-image copies can be shared at zero slot cost; otherwise the trusted body is encoded exactly like `write` into a fresh, contiguous, previously free and unreserved healthy extent. `new_slot_limit` caps only those freshly written extents (relocated reservations and shared copies are free). All repointed references and reservation positions publish in one transaction, so a failed or interrupted call leaves the image, mapping and reservations exactly as they were; retrying with the same arguments is always valid. If no trusted source exists the call raises `RetiredMedia`; if no placement fits the sources, healthy-slot rules and budget together, it raises `NoSpace`. These entry points support volumes of at most 512 slots with logical blocks up to 1 MiB; older volumes gain the feature on open without rebuilding the image.
+
+```python
+from volume import NoSpace, RetiredMedia, Volume
+
+volume = Volume(folder, blocks=8, block_size=32, slot_size=16, slots=20)
+volume.write(0, body)                  # extent occupies slots 0-1
+volume.write(1, body)                  # a second physical copy at slots 2-3
+volume.write(2, other_body)            # unique block at slots 4-5
+volume.retire_slots([0, 4])            # alert: slots 0 and 4 are bad
+
+# Reading any root through a damaged extent is isolated immediately.
+try:
+    volume.read(0)
+except RetiredMedia:
+    pass
+volume.read(1)                         # the healthy copy still serves
+
+# Slot 0 has a verified in-image copy (shared, zero new slots); slot 4 needs
+# an external, digest-checked replacement written into healthy free slots.
+volume.rebuild_media(
+    [0, 4], [],
+    replacements={4: other_body},
+    new_slot_limit=2,
+)
+volume.read(0)                         # repointed onto the verified copy
+volume.read(2)                         # served from the fresh healthy extent
+
+# What to do when a later repair cannot complete right now:
+volume.retire_slots([10])             # a slot of some other mapped extent
+try:
+    volume.rebuild_media([10], [], new_slot_limit=2)
+except RetiredMedia:
+    # No verified copy and no replacement: keep serving everything else,
+    # restore a trusted backup of this logical block, then retry with it in
+    # replacements. The retired slots stay excluded in the meantime.
+    pass
+except NoSpace:
+    # Free or relocate healthy data (or raise new_slot_limit) and retry;
+    # nothing was published, so the same call is safe to reissue.
+    pass
+```
+
+If a process dies at the `fault("after_rebuild_sync")` point, the new bytes are already synced into free slots but nothing references them yet: both the still-open instance and a reopened one keep enforcing the retired reads and the unfulfillable old reservation, and an identical retry completes the publish. Bytes written into not-yet-referenced slots simply remain unused.
+
 Python 3.9+ with the standard library.
 
 ```sh
