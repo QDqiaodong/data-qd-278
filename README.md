@@ -128,6 +128,82 @@ except NoSpace:
 
 If a process dies at the `fault("after_rebuild_sync")` point, the new bytes are already synced into free slots but nothing references them yet: both the still-open instance and a reopened one keep enforcing the retired reads and the unfulfillable old reservation, and an identical retry completes the publish. Bytes written into not-yet-referenced slots simply remain unused.
 
+## Protecting a read-only snapshot against one segment fault
+
+A checkpoint snapshot can be given **revocable single-segment fault protection**: after one physical extent is retired or fails its byte check, `Volume.read(block, root=name)` still returns the protected block's original bytes from material the protection itself holds and verifies, while ordinary reads keep their old errors. When the original is healthy, reads still take the ordinary `Volume.read` path directly.
+
+`protect_snapshot(name, blocks, *, extra_slot_limit, fault=None)` registers protection for 1–8 distinct, in-range logical block numbers supplied as a list or tuple. `name` must be an existing read-only snapshot following the snapshot naming rules: malformed names, `live` and fork/baseline names raise `ValueError`, while a well-formed but absent name raises `KeyError`. The entry supports volumes with at most 4096 logical blocks, 512 slots and 1 MiB logical blocks; at most four snapshots may be protected at once, and a fifth new registration raises `NoSpace`. `extra_slot_limit` is an integer from 0 to the volume slot count and caps the slots this call newly occupies. On success it returns the ascending tuple of protected block numbers. Calling it again with the same snapshot and the same block set returns the original tuple and keeps the existing protection; the same name with a different block set raises `ValueError` until `unprotect_snapshot(name)` or `drop(name)` clears the registration.
+
+During establishment every mapped selected block is actually read and digest-checked through the same retirement isolation and full-decode verification as `read`, so a retired or corrupt trusted original raises the same `RetiredMedia`/`IOError`; a hole reads as zero and registers no material or slots. For the single-segment promise, each distinct non-hole content receives one redundancy copy on a physical segment outside **all** selected original segments. The call first reuses a healthy, actually verified in-image extent carrying the same content digest — including an extent held by another protection — and records its own reference, so the segment stays held even when the ordinary root that originally owned it is overwritten or deleted. If no such outside copy exists, the missing body is encoded exactly like `write` (compression when it helps) and packed into runs that were unallocated, unreserved and unretired when the call began; the new extents' slot spans are charged against `extra_slot_limit`. The call must succeed when every non-hole content already has an outside verified copy, or when the initial free runs plus the budget can place all missing copies; otherwise it raises `NoSpace`. The plan explicitly enumerates the loss of each material segment; the resulting two-independent-segments layout lets every protected block survive any one segment failure. On any parameter, trusted-original, quota or capacity rejection the image bytes and protection state remain exactly as before; real image read/write/sync failures propagate as `OSError`/`IOError`, distinct from `NoSpace`.
+
+Protection-held occupancy is included in `layout()` and deduplicated by `(start, span)`. Every existing allocator counts it: plain `write`, `reserve` and its defragmentation, `write_reserved`, `rebuild_media` and fork publishing all treat protection intervals as occupied. Protection materials are fixed at their physical addresses, so reservation defragmentation treats them as uncrossable boundaries and never moves them; a protected snapshot's own original extents may still be relocated by defrag and are remapped through the usual mapping update. Retirement records keep their original persistence and isolation rules.
+
+For a faulted read, the snapshot's ordinary mapping is tried first. On a retirement or detectable media check error for a registered block, each held material is checked for retirement overlap and then fully decoded and verified against the snapshot block's original digest; every participating material must pass its own health and integrity check. The first trustworthy body is returned. Recovery only delivers bytes: the image, mappings, layout and retirement records are unchanged, and `rebuild_media` can still be arranged afterwards. If no held material can be trusted, the **original** read error is re-raised. Unprotected blocks and roots — including `live` and other snapshots referencing the same bad segment — retain the previous query and read errors. A fault over several segments still recovers whenever a trusted material survives.
+
+`snapshot_protection(name)` returns the actually registered ascending block tuple, or `()` when the snapshot has no protection. `unprotect_snapshot(name)` removes the protection and is repeatable (it returns the released tuple, or `()`); afterwards reads follow the original rules and the newly held slots are free again, while segments still referenced by ordinary mappings or other protections remain occupied. `drop(name)` deletes the snapshot and its protection together; recreating the same name later starts with no protection. The snapshot identity and geometry checks for these two query/release entries match the establish entry.
+
+The publish protocol has one interruption point. After every new redundancy extent is written, flushed and fsynced (and read back and verified) but before the protection registration transaction commits, an optional `fault` hook is invoked as `fault('before_protection_publish')`; the hook may exit the process (the crash tests use `os._exit`), and reentrancy is not required. On the next access — from an instance already open before the exit or from a freshly reopened one — the whole protection is still unregistered, `snapshot_protection(name)` is `()`, `layout()` shows no protection occupancy, and the original roots and slot allocation work normally; bytes previously written into unreferenced empty slots may remain and are reused or overwritten by the retry. The caller's continuation is the same recovery pattern as the other staged operations: reopen if needed and reissue the identical `protect_snapshot` call; a successful registration is durable across reopenings.
+
+```python
+# Runnable example: run from the project directory with
+#     python3 -B protect_readme_example.py
+import hashlib
+import tempfile
+
+from volume import NoSpace, RetiredMedia, Volume
+
+A = hashlib.sha256(b'checkpoint/A').digest()
+B = hashlib.sha256(b'checkpoint/B').digest()
+
+with tempfile.TemporaryDirectory() as folder:
+    v = Volume(folder, blocks=8, block_size=32, slot_size=16, slots=12)
+    v.write(0, A)
+    v.write(1, B)
+    v.snapshot('checkpoint')
+    v.snapshot('ordinary')
+    v.write(2, A)          # witness keeps second physical copies of A and B
+    v.write(3, B)
+    v.snapshot('witness')
+    v.write(2, b'w' * 32)  # live moves on to new one-slot extents
+    v.write(3, b'x' * 32)
+    with v.image.open('r+b') as f:  # corrupt the B copy still held by witness
+        f.seek(6 * 16)
+        f.write(b'Z' * 32)
+
+    try:
+        v.protect_snapshot('checkpoint', [0, 1], extra_slot_limit=0)
+    except NoSpace:
+        # B has no verified copy outside its original segment and only two
+        # healthy free slots remain. Nothing was changed: raise the budget
+        # (or free slots) and reissue the same call.
+        pass
+    assert v.snapshot_protection('checkpoint') == ()
+
+    assert v.protect_snapshot(
+        'checkpoint', [0, 1], extra_slot_limit=2) == (0, 1)
+    assert (10, 2) in v.layout()      # B's fresh redundancy occupies slots 10-11
+
+    v.retire_slots([0])               # one slot of A's original segment is bad
+    assert v.read(0, root='checkpoint') == A   # restored from held material
+    for root in ('live', 'ordinary'):
+        try:
+            v.read(0, root=root)
+        except RetiredMedia:
+            pass                      # unprotected roots keep the original error
+        else:
+            raise AssertionError(root)
+
+    v.unprotect_snapshot('checkpoint')  # release the held redundancy slots
+    assert v.snapshot_protection('checkpoint') == ()
+    assert v.reserve('freed', 2, move_limit=0) == (10, 2)
+    try:
+        v.read(0, root='checkpoint')
+    except RetiredMedia:
+        pass                            # the damaged original is visible again
+```
+
+`protect_demo.py` runs this same arrangement with printed output, including the zero-budget refusal and the capacity recovered after unprotect. `test_protection.py` covers the full acceptance matrix, including the independent-process exit at `before_protection_publish` (verified from both the pre-existing and a reopened `Volume`), retry across reopenings, and a `rebuild_media` construction where the two protected blocks of one snapshot share a single original segment.
+
 ## Copying snapshots between volumes with a delta
 
 `export_delta(base, target, sink, *, fault=None)` streams the logical blocks that differ between two read-only snapshots as one self-describing binary package, and `apply_delta(source, *, fault=None)` decides whether to adopt it. Names must be existing snapshots; a missing name is a `KeyError` while `live`, a fork or a malformed name is a `ValueError`. Both snapshots' logical versions are fixed before the first byte is emitted, so deleting or recreating either name mid-stream cannot change what is sent. Equality is whole-block content, so a hole and an explicitly stored zero block are the same. Only differing blocks appear: a zero target block is a bodiless record, any other block carries its whole verified, uncompressed bytes. Both calls return the target checkpoint id as lowercase hex.
@@ -186,6 +262,7 @@ python3 -m venv .venv
 .venv/bin/python -m pip check
 .venv/bin/python -B -m unittest -v
 .venv/bin/python -B demo.py
+.venv/bin/python -B protect_demo.py
 ```
 
 ```text

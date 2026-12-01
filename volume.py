@@ -65,6 +65,11 @@ MAX_DELTA_SLOTS = 512
 MAX_DELTA_BLOCK_SIZE = 2 ** 20
 MAX_DELTA_RECORDS = 32
 MAX_DELTA_STAGING = 32 * 2 ** 20 + 4096
+MAX_PROTECTED_SNAPSHOTS = 4
+MAX_PROTECT_BLOCKS_PER_CALL = 8
+MAX_PROTECT_BLOCKS = 4096
+MAX_PROTECT_SLOTS = 512
+MAX_PROTECT_BLOCK_SIZE = 2 ** 20
 _DELTA_MAGIC = b'COWDLT1\x00'
 _DELTA_HEADER = struct.Struct('>8sIII32s32s')
 _DELTA_RECORD = struct.Struct('>IB')
@@ -132,6 +137,25 @@ class Volume:
                     id INTEGER PRIMARY KEY CHECK (id = 1), plan TEXT)''')
                 db.execute('''CREATE TABLE IF NOT EXISTS delta_extensions (
                     start INTEGER, span INTEGER)''')
+                db.execute('''CREATE TABLE IF NOT EXISTS snapshot_protections (
+                    name TEXT PRIMARY KEY REFERENCES roots(name) ON DELETE CASCADE)''')
+                db.execute('''CREATE TABLE IF NOT EXISTS protection_blocks (
+                    name TEXT NOT NULL REFERENCES snapshot_protections(name) ON DELETE CASCADE,
+                    logical INTEGER NOT NULL,
+                    digest BLOB NOT NULL,
+                    PRIMARY KEY (name, logical))''')
+                db.execute('''CREATE TABLE IF NOT EXISTS protection_materials (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL REFERENCES snapshot_protections(name) ON DELETE CASCADE,
+                    logical INTEGER NOT NULL,
+                    start INTEGER NOT NULL,
+                    span INTEGER NOT NULL,
+                    length INTEGER NOT NULL,
+                    packed INTEGER NOT NULL,
+                    digest BLOB NOT NULL,
+                    fresh INTEGER NOT NULL DEFAULT 0)''')
+                db.execute('CREATE INDEX IF NOT EXISTS idx_protection_materials_block '
+                           'ON protection_materials(name, logical)')
             self._recover()
 
     @contextmanager
@@ -290,6 +314,9 @@ class Volume:
     def _extents(db):
         rows = db.execute('SELECT DISTINCT start, span FROM mapping ORDER BY start').fetchall()
         rows += db.execute('SELECT start, span FROM delta_extensions').fetchall()
+        # Protection materials are physical occupancy too; intervals shared
+        # with mapping extents are deduplicated by the final set.
+        rows += db.execute('SELECT DISTINCT start, span FROM protection_materials').fetchall()
         return tuple(sorted(set(rows)))
 
     @staticmethod
@@ -840,30 +867,78 @@ class Volume:
             self._recover_transfer()
             with self._transaction() as db:
                 kind = self._require_user_root(db, root)
-                lookup_roots = (
-                    (self._trial_root(root), self._base_root(root))
-                    if kind == 'fork' else (root,))
-                entry = None
-                for lookup in lookup_roots:
-                    entry = self._mapping_row(db, lookup, block)
-                    if entry is not None:
-                        break
-                if entry is None:
-                    return bytes(self._block_size)
-                start, span, length, packed, digest = entry
-                retired = self._retired(db)
-                if self._touches_retired(start, span, retired):
-                    raise RetiredMedia('extent includes a retired slot')
-                with self.image.open('rb') as file:
-                    file.seek(start * self._slot_size)
-                    data = file.read(length)
+                protected = (kind == 'snapshot'
+                             and db.execute('SELECT 1 FROM snapshot_protections WHERE name = ?',
+                                            (root,)).fetchone() is not None)
                 try:
-                    body = zlib.decompress(data) if packed else data
-                except zlib.error as error:
-                    raise IOError('corrupt backing extent') from error
-                if len(body) != self._block_size or sha256(body).digest() != digest:
-                    raise IOError('corrupt backing extent')
+                    return self._read_root_body(db, root, kind, block)
+                except IOError as original:
+                    # A protected snapshot falls back to the materials its
+                    # protection holds; anything untrusted keeps the original
+                    # read error. Non-protected roots keep the old path.
+                    if not protected:
+                        raise
+                    recovered = self._read_protected_material(db, root, block)
+                    if recovered is None:
+                        raise
+                    return recovered
+
+    def _read_root_body(self, db, root, kind, block):
+        """The pre-protection read path: fork trial/base lookup or one root."""
+        lookup_roots = (
+            (self._trial_root(root), self._base_root(root))
+            if kind == 'fork' else (root,))
+        entry = None
+        for lookup in lookup_roots:
+            entry = self._mapping_row(db, lookup, block)
+            if entry is not None:
+                break
+        if entry is None:
+            return bytes(self._block_size)
+        start, span, length, packed, digest = entry
+        retired = self._retired(db)
+        if self._touches_retired(start, span, retired):
+            raise RetiredMedia('extent includes a retired slot')
+        with self.image.open('rb') as file:
+            file.seek(start * self._slot_size)
+            data = file.read(length)
+        try:
+            body = zlib.decompress(data) if packed else data
+        except zlib.error as error:
+            raise IOError('corrupt backing extent') from error
+        if len(body) != self._block_size or sha256(body).digest() != digest:
+            raise IOError('corrupt backing extent')
+        return body
+
+    def _read_protected_material(self, db, name, block):
+        """Recover one protected block from held materials, fully verified.
+
+        Returns the logical body or None when no held material is healthy and
+        checksum-valid against the snapshot block's original digest. Read-only:
+        it never touches the image, mapping or retirement records.
+        """
+        registered = db.execute(
+            'SELECT digest FROM protection_blocks WHERE name = ? AND logical = ?',
+            (name, block)).fetchone()
+        if registered is None:
+            return None
+        expected = registered[0]
+        current = self._mapping_row(db, name, block)
+        if current is not None:
+            # The snapshot mapping is immutable while the protection exists;
+            # its stored digest is the authoritative original content hash.
+            expected = current[4]
+        retired = self._retired(db)
+        materials = db.execute(
+            'SELECT start, span, length, packed, digest FROM protection_materials '
+            'WHERE name = ? AND logical = ? ORDER BY id', (name, block)).fetchall()
+        for start, span, length, packed, _material_digest in materials:
+            if self._touches_retired(start, span, retired):
+                continue
+            body = self._read_verified(start, length, packed, expected)
+            if body is not None:
                 return body
+        return None
 
     def snapshot(self, name):
         if not self._valid_root_name(name):
@@ -889,7 +964,288 @@ class Volume:
                     raise KeyError(name)
                 if row[0] != 'snapshot':
                     raise ValueError(f'{name!r} is a writable fork; use discard_fork')
+                # Removing the protection releases its registration; material
+                # segments still referenced by mappings or other protections
+                # stay occupied through those rows.
+                db.execute('DELETE FROM snapshot_protections WHERE name = ?', (name,))
                 db.execute('DELETE FROM roots WHERE name = ?', (name,))
+
+    def _check_protect_support(self):
+        if (self._blocks > MAX_PROTECT_BLOCKS or self._slots > MAX_PROTECT_SLOTS
+                or self._block_size > MAX_PROTECT_BLOCK_SIZE):
+            raise ValueError('volume geometry exceeds snapshot protection support')
+
+    def _validate_protect_request(self, name, blocks, extra_slot_limit):
+        self._check_protect_support()
+        if not self._valid_root_name(name):
+            raise ValueError('invalid snapshot name')
+        if not isinstance(blocks, (list, tuple)) or not (
+                1 <= len(blocks) <= MAX_PROTECT_BLOCKS_PER_CALL):
+            raise ValueError('blocks must be a list or tuple of 1 to 8 logical block numbers')
+        seen = set()
+        normalized = []
+        for block in blocks:
+            if type(block) is not int or not 0 <= block < self._blocks:
+                raise ValueError('logical block out of bounds')
+            if block in seen:
+                raise ValueError('blocks must contain distinct logical block numbers')
+            seen.add(block)
+            normalized.append(block)
+        if type(extra_slot_limit) is not int or not (
+                0 <= extra_slot_limit <= self._slots):
+            raise ValueError('extra_slot_limit must be an integer between 0 and the slot count')
+        return tuple(sorted(normalized))
+
+    def _protect_root(self, db, name):
+        """Resolve a protect entry's snapshot name with the shared identity rules."""
+        kind = self._require_user_root(db, name)
+        if kind != 'snapshot':
+            raise ValueError(f'{name!r} is not a read-only snapshot')
+        return kind
+
+    def _find_outside_protection_copy(self, db, digest, original_addresses, retired):
+        """A healthy, fully verified extent holding one content outside originals.
+
+        Only segments that pass the ordinary read rules (retirement isolation plus
+        full decode and digest check) are reusable. Mapping extents and materials
+        already held by other protections are both candidates; the address set
+        dedupes the same physical segment referenced from several places.
+        """
+        candidates = db.execute(
+            'SELECT DISTINCT start, span, length, packed FROM mapping '
+            'WHERE digest = ? ORDER BY start', (digest,)).fetchall()
+        candidates += db.execute(
+            'SELECT DISTINCT start, span, length, packed FROM protection_materials '
+            'WHERE digest = ? ORDER BY start', (digest,)).fetchall()
+        seen = set()
+        for start, span, length, packed in candidates:
+            address = (start, span)
+            if address in seen or address in original_addresses:
+                continue
+            seen.add(address)
+            if self._touches_retired(start, span, retired):
+                continue
+            if self._read_verified(start, length, packed, digest) is not None:
+                return start, span, length, packed
+        return None
+
+    def _verify_protection_fault_coverage(self, selected, originals, materials):
+        """Confirm loss of any one material segment leaves every block recoverable.
+
+        Each protected block keeps its snapshot original and exactly one held
+        redundancy on a segment outside every selected original address, so a
+        single segment fault can never take both copies of a content group.
+        The enumeration below checks that property over the planned graph.
+        """
+        addresses = set()
+        for block in selected:
+            item = originals[block]
+            if item['row'] is None:
+                continue
+            addresses.add((item['row'][0], item['row'][1]))
+            spec = materials[item['digest']]
+            addresses.add((spec['start'], spec['span']))
+        for failed in addresses:
+            for block in selected:
+                item = originals[block]
+                if item['row'] is None:
+                    continue  # a hole is the zero block and occupies no material
+                original_address = (item['row'][0], item['row'][1])
+                material_address = (materials[item['digest']]['start'],
+                                    materials[item['digest']]['span'])
+                surviving = [addr for addr in (original_address, material_address)
+                              if addr != failed]
+                if not surviving:
+                    raise NoSpace('protection cannot cover the loss of one physical segment')
+
+    def _plan_protection(self, db, name, selected, extra_slot_limit):
+        """Read-only protection planning; returns the publish plan or a replay tuple."""
+        self._protect_root(db, name)
+        registered = tuple(row[0] for row in db.execute(
+            'SELECT logical FROM protection_blocks WHERE name = ? ORDER BY logical',
+            (name,)))
+        if db.execute('SELECT 1 FROM snapshot_protections WHERE name = ?',
+                      (name,)).fetchone() is not None:
+            if set(registered) != set(selected):
+                raise ValueError(
+                    f'snapshot {name!r} is already protected for a different block set; '
+                    'unprotect it before re-registering')
+            return {'replay': registered}
+        if (db.execute('SELECT COUNT(*) FROM snapshot_protections').fetchone()[0]
+                >= MAX_PROTECTED_SNAPSHOTS):
+            raise NoSpace('at most 4 snapshots may hold protection at once')
+
+        retired = self._retired(db)
+        zero_digest = sha256(bytes(self._block_size)).digest()
+        # Follow the ordinary read rules for every mapped selected block:
+        # retirement isolation first, then full decode and digest verification.
+        originals = {}
+        original_addresses = set()
+        for block in selected:
+            row = self._mapping_row(db, name, block)
+            if row is None:
+                # A hole is the full zero block: register its content digest and
+                # hold no material or slots.
+                originals[block] = {'row': None, 'digest': zero_digest, 'body': None}
+                continue
+            start, span, _length, _packed, digest = row
+            if self._touches_retired(start, span, retired):
+                raise RetiredMedia('extent includes a retired slot')
+            body = self._read_row_verified(row)
+            originals[block] = {'row': row, 'digest': digest, 'body': body}
+            original_addresses.add((start, span))
+
+        groups = {}
+        for block in selected:
+            item = originals[block]
+            if item['row'] is not None:
+                groups.setdefault(item['digest'], []).append(block)
+
+        # One redundancy material per distinct non-hole content. Prefer a
+        # verified copy outside ALL selected original segments; otherwise
+        # encode the missing copy exactly like write() and pack it into slots
+        # that were free, unreserved and unretired when the call began.
+        materials = {}
+        fresh_tasks = []
+        fresh_specs = []
+        new_slot_total = 0
+        free_runs = list(self._free_runs(
+            self._extents(db), self._reservations(db), retired))
+        for digest in sorted(groups, key=lambda d: d.hex()):
+            copy = self._find_outside_protection_copy(
+                db, digest, original_addresses, retired)
+            if copy is not None:
+                start, span, length, packed = copy
+                materials[digest] = {
+                    'fresh': False, 'start': start, 'span': span,
+                    'length': length, 'packed': packed, 'digest': digest}
+                continue
+            body = originals[groups[digest][0]]['body']
+            compressed = zlib.compress(body)
+            packed = len(compressed) < len(body)
+            data = compressed if packed else body
+            length = len(data)
+            span = (length + self._slot_size - 1) // self._slot_size
+            if new_slot_total + span > extra_slot_limit:
+                raise NoSpace(
+                    f'protection of {len(groups[digest])} block(s) needs {span} new slot(s) '
+                    f'but extra_slot_limit leaves {extra_slot_limit - new_slot_total}')
+            new_slot_total += span
+            spec = {'fresh': True, 'start': None, 'span': span, 'length': length,
+                    'packed': int(packed), 'digest': digest, 'data': data}
+            materials[digest] = spec
+            fresh_specs.append(spec)
+            fresh_tasks.append(('prot', digest, span))
+
+        placement = self._pack(fresh_tasks, free_runs) if fresh_tasks else {}
+        if placement is None:
+            raise NoSpace('no free run arrangement can hold the protection copies')
+        for spec in fresh_specs:
+            spec['start'] = placement[spec['digest']]
+
+        self._verify_protection_fault_coverage(selected, originals, materials)
+
+        registrations = []
+        for block in selected:
+            item = originals[block]
+            if item['row'] is None:
+                registrations.append((block, item['digest'], None))
+            else:
+                spec = materials[item['digest']]
+                registrations.append((block, item['digest'], spec))
+        return {'replay': None, 'selected': selected, 'registrations': registrations,
+                'fresh_specs': fresh_specs, 'new_slot_total': new_slot_total}
+
+    def protect_snapshot(self, name, blocks, *, extra_slot_limit, fault=None):
+        """Add revocable single-segment fault protection to a read-only snapshot.
+
+        Returns the ascending tuple of protected logical block numbers. Repeating
+        the same snapshot and block set returns the existing tuple unchanged; a
+        different set for the same name is a ValueError until unprotect.
+        """
+        selected = self._validate_protect_request(name, blocks, extra_slot_limit)
+        with self._locked():
+            self._recover()
+            self._recover_transfer()
+            with self._transaction() as db:
+                plan = self._plan_protection(db, name, selected, extra_slot_limit)
+            if plan['replay'] is not None:
+                return plan['replay']
+
+            # Phase A: make every new redundancy extent durable in its planned
+            # slots while nothing references it yet. Reused materials already
+            # exist and are verified by the planner.
+            if plan['fresh_specs']:
+                with self.image.open('r+b') as file:
+                    for spec in plan['fresh_specs']:
+                        file.seek(spec['start'] * self._slot_size)
+                        file.write(spec['data'])
+                    file.flush()
+                    os.fsync(file.fileno())
+                # Read the fresh material back through the same verification
+                # rules before the protection is allowed to take effect.
+                for spec in plan['fresh_specs']:
+                    if self._read_verified(
+                            spec['start'], spec['length'], spec['packed'],
+                            spec['digest']) is None:
+                        raise IOError('written protection material fails its integrity check')
+
+            # The materials are durable but the registration does not exist yet:
+            # a process exiting here leaves the protection unregistered and the
+            # orphaned bytes in unreferenced slots; the identical retry works.
+            if fault is not None:
+                fault('before_protection_publish')
+
+            # Phase B: register the protection and every held material atomically.
+            with self._transaction() as db:
+                db.execute('INSERT INTO snapshot_protections(name) VALUES (?)', (name,))
+                for block, digest, spec in plan['registrations']:
+                    db.execute(
+                        'INSERT INTO protection_blocks(name, logical, digest) '
+                        'VALUES (?, ?, ?)', (name, block, digest))
+                    if spec is not None:
+                        db.execute(
+                            'INSERT INTO protection_materials '
+                            '(name, logical, start, span, length, packed, digest, fresh) '
+                            'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+                            (name, block, spec['start'], spec['span'], spec['length'],
+                             spec['packed'], spec['digest'], int(spec['fresh'])))
+            return selected
+
+    def snapshot_protection(self, name):
+        """The actually registered ascending block tuple for a snapshot, else ()."""
+        self._check_protect_support()
+        if not self._valid_root_name(name):
+            raise ValueError('invalid snapshot name')
+        with self._locked():
+            self._recover()
+            self._recover_transfer()
+            with self._transaction() as db:
+                self._protect_root(db, name)
+                return tuple(row[0] for row in db.execute(
+                    'SELECT logical FROM protection_blocks WHERE name = ? ORDER BY logical',
+                    (name,)))
+
+    def unprotect_snapshot(self, name):
+        """Remove a snapshot's protection; repeatable for an unprotected snapshot.
+
+        Returns the ascending tuple that was registered (() when there was none).
+        Material segments still referenced by ordinary roots or other protections
+        remain occupied.
+        """
+        self._check_protect_support()
+        if not self._valid_root_name(name):
+            raise ValueError('invalid snapshot name')
+        with self._locked():
+            self._recover()
+            self._recover_transfer()
+            with self._transaction() as db:
+                self._protect_root(db, name)
+                removed = tuple(row[0] for row in db.execute(
+                    'SELECT logical FROM protection_blocks WHERE name = ? ORDER BY logical',
+                    (name,)))
+                db.execute('DELETE FROM snapshot_protections WHERE name = ?', (name,))
+                return removed
 
     def fork(self, name, *, base='live'):
         """Create a writable branch pinned to the current live or a snapshot."""
@@ -1260,13 +1616,15 @@ class Volume:
                 extents = self._extents(db)
                 reservations = self._reservations(db)
                 retired = self._retired(db)
+                protected = tuple(db.execute(
+                    'SELECT DISTINCT start, span FROM protection_materials ORDER BY start'))
                 plan = None
                 for start, length in self._free_runs(extents, reservations, retired):
                     if length >= slots:
                         plan = (0, start, ())
                         break
                 if plan is None:
-                    plan = self._plan_defrag(extents, reservations, retired, slots)
+                    plan = self._plan_defrag(extents, reservations, retired, slots, protected)
                 if plan is None or plan[0] > move_limit:
                     raise NoSpace(f'no contiguous run of {slots} slots')
                 cost, gap, moves = plan
@@ -1279,21 +1637,25 @@ class Volume:
                 db.execute('INSERT INTO reservations VALUES (?,?,?)', (name, gap, slots))
             return gap, slots
 
-    def _plan_defrag(self, extents, reservations, retired, need):
+    def _plan_defrag(self, extents, reservations, retired, need, protected=()):
         """Cheapest (gap, moves) opening a run of need slots, or None.
 
         Extents keep their relative order and stay inside the segment bounded
         by the neighbouring reservations. Retired slots, and any extent that
         touches one, are uncrossable barriers: the damaged extent cannot move
-        and healthy extents may never be relocated onto a retired slot. For a
-        gap at g and a split after m extents, the left group must fit before g
-        and the right group after g + need; each side's minimum moved width is
-        a small knapsack-style DP over which extents stay put.
+        and healthy extents may never be relocated onto a retired slot.
+        Protection materials are fixed at their physical addresses, so their
+        intervals are barriers too: defragmentation never moves them and never
+        relocates another extent across them. For a gap at g and a split after
+        m extents, the left group must fit before g and the right group after
+        g + need; each side's minimum moved width is a small knapsack-style DP
+        over which extents stay put.
         """
         barriers = list(reservations)
         barriers.extend((slot, 1) for slot in retired)
         barriers.extend((start, width) for start, width in extents
                         if self._touches_retired(start, width, retired))
+        barriers.extend(protected)
         blocked = self._merge(barriers)
         segments = []
         cursor = 0
@@ -1570,8 +1932,14 @@ class Volume:
             # Phase 1: validate everything and resolve trusted sources, writing nothing.
             with self._transaction() as db:
                 retired = self._retired(db)
+                # all_extents is the full occupied set (including protection
+                # materials) for placement accounting; rebuild only repairs
+                # mapping-referenced extents, so selection resolves against
+                # mapping intervals alone.
                 all_extents = self._extents(db)
-                span_by_start = {start: span for start, span in all_extents}
+                mapping_extents = db.execute(
+                    'SELECT DISTINCT start, span FROM mapping').fetchall()
+                span_by_start = {start: span for start, span in mapping_extents}
                 selected = set(extents)
                 for key in replacements:
                     if key not in selected:
