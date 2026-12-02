@@ -65,6 +65,13 @@ MAX_DELTA_SLOTS = 512
 MAX_DELTA_BLOCK_SIZE = 2 ** 20
 MAX_DELTA_RECORDS = 32
 MAX_DELTA_STAGING = 32 * 2 ** 20 + 4096
+MAX_RETENTION_SNAPSHOTS = 8
+MAX_RETENTION_REQUIRED_BLOCKS = 8
+MAX_RETENTION_WRITES = 4
+MAX_RETENTION_BLOCKS = 4096
+MAX_RETENTION_SLOTS = 512
+MAX_RETENTION_BLOCK_SIZE = 2 ** 20
+_RETENTION_STATE = 'retention_state'
 MAX_PROTECTED_SNAPSHOTS = 4
 MAX_PROTECT_BLOCKS_PER_CALL = 8
 MAX_PROTECT_BLOCKS = 4096
@@ -91,6 +98,7 @@ class Volume:
         self._reloc = root / 'volume.reloc'
         self._publish_staging = root / 'volume.publish'
         self._delta_stage = root / 'volume.delta'
+        self._retention_stage = root / 'volume.retention'
         self._transfer_file = root / 'volume.transfer'
         self._lockfile = root / 'volume.lock'
         self._blocks, self._block_size, self._slot_size, self._slots = blocks, block_size, slot_size, slots
@@ -156,6 +164,8 @@ class Volume:
                     fresh INTEGER NOT NULL DEFAULT 0)''')
                 db.execute('CREATE INDEX IF NOT EXISTS idx_protection_materials_block '
                            'ON protection_materials(name, logical)')
+                db.execute('''CREATE TABLE IF NOT EXISTS retention_state (
+                    id INTEGER PRIMARY KEY CHECK (id = 1), phase TEXT NOT NULL, plan TEXT NOT NULL)''')
             self._recover()
 
     @contextmanager
@@ -206,6 +216,7 @@ class Volume:
                 self._reloc.unlink()
         self._recover_publish()
         self._recover_delta()
+        self._recover_retention()
 
     def _recover_delta(self):
         """Release the occupancy an interrupted import reserved.
@@ -260,6 +271,50 @@ class Volume:
                 raise IOError(f'unknown publish recovery phase {phase!r}')
         with suppress(OSError):
             self._publish_staging.unlink()
+
+    def _recover_retention(self):
+        """Resolve an interrupted retention batch.
+
+        A 'prepared' batch has durably journaled the original bytes of every
+        image range its new extents overwrote in slots still held by the
+        selected snapshots, then synced the new bytes. The decision never
+        became durable, so the journal is replayed to restore those ranges and
+        the old visible state returns; new bytes left in initially free slots
+        are harmless orphan data. A 'committed' batch already deleted the
+        selected snapshots and swapped live in one transaction, so the new
+        state is the complete one and only the residue is removed.
+        """
+        with self._transaction() as db:
+            row = db.execute('SELECT phase, plan FROM retention_state WHERE id = 1').fetchone()
+            if row is None:
+                with suppress(OSError):
+                    self._retention_stage.unlink()
+                return
+            phase, plan_text = row
+            plan = json.loads(plan_text)
+            if phase == 'prepared':
+                try:
+                    backup = self._retention_stage.read_bytes()
+                except FileNotFoundError as error:
+                    raise IOError('interrupted retention is missing its staging file') from error
+                with self.image.open('r+b') as file:
+                    for item in plan.get('backup', ()):
+                        target_offset = item['target_offset']
+                        length = item['length']
+                        backup_offset = item['backup_offset']
+                        if len(backup) < backup_offset + length:
+                            raise IOError('retention staging file is truncated')
+                        file.seek(target_offset)
+                        file.write(backup[backup_offset:backup_offset + length])
+                    file.flush()
+                    os.fsync(file.fileno())
+                db.execute('DELETE FROM retention_state WHERE id = 1')
+            elif phase == 'committed':
+                db.execute('DELETE FROM retention_state WHERE id = 1')
+            else:
+                raise IOError(f'unknown retention recovery phase {phase!r}')
+        with suppress(OSError):
+            self._retention_stage.unlink()
 
     def _check_fork_support(self):
         if (self._slots > MAX_FORK_SLOTS or self._block_size > MAX_FORK_BLOCK_SIZE
@@ -1246,6 +1301,371 @@ class Volume:
                     (name,)))
                 db.execute('DELETE FROM snapshot_protections WHERE name = ?', (name,))
                 return removed
+
+    def _check_retention_support(self):
+        if (self._blocks > MAX_RETENTION_BLOCKS or self._slots > MAX_RETENTION_SLOTS
+                or self._block_size > MAX_RETENTION_BLOCK_SIZE):
+            raise ValueError('volume geometry exceeds retention support')
+
+    def _validate_retention_snapshots(self, snapshots):
+        self._check_retention_support()
+        if not isinstance(snapshots, (list, tuple)) or not (
+                1 <= len(snapshots) <= MAX_RETENTION_SNAPSHOTS):
+            raise ValueError('snapshots must be a list or tuple of 1 to 8 names')
+        names, seen = [], set()
+        for name in snapshots:
+            if not self._valid_root_name(name):
+                raise ValueError('invalid snapshot name')
+            if name in seen:
+                raise ValueError('snapshot names must be distinct')
+            seen.add(name)
+            names.append(name)
+        return tuple(names)
+
+    def _validate_required_blocks(self, required_blocks):
+        if not isinstance(required_blocks, (list, tuple)) or not (
+                1 <= len(required_blocks) <= MAX_RETENTION_REQUIRED_BLOCKS):
+            raise ValueError('required_blocks must be a list or tuple of 1 to 8 blocks')
+        blocks, seen = [], set()
+        for block in required_blocks:
+            if type(block) is not int or not 0 <= block < self._blocks:
+                raise ValueError('logical block out of bounds')
+            if block in seen:
+                raise ValueError('required blocks must be distinct')
+            seen.add(block)
+            blocks.append(block)
+        return tuple(blocks)
+
+    def _validate_retention_writes(self, writes):
+        if not isinstance(writes, (list, tuple)) or not (
+                1 <= len(writes) <= MAX_RETENTION_WRITES):
+            raise ValueError('writes must be a list or tuple of 1 to 4 (block, body) pairs')
+        encoded, seen = [], set()
+        for item in writes:
+            if not isinstance(item, (list, tuple)) or len(item) != 2:
+                raise ValueError('writes must contain (block, body) pairs')
+            block, body = item
+            if type(block) is not int or not 0 <= block < self._blocks:
+                raise ValueError('logical block out of bounds')
+            if block in seen:
+                raise ValueError('duplicate logical block in batch')
+            seen.add(block)
+            if not isinstance(body, bytes) or len(body) != self._block_size:
+                raise ValueError('write requires one complete logical block')
+            compressed = zlib.compress(body)
+            packed = len(compressed) < self._block_size
+            data = compressed if packed else body
+            length = len(data)
+            span = (length + self._slot_size - 1) // self._slot_size
+            encoded.append({'block': block, 'data': data, 'span': span,
+                            'length': length, 'packed': int(packed),
+                            'digest': sha256(body).digest()})
+        return tuple(encoded)
+
+    @staticmethod
+    def _resolve_snapshot_names(db, names):
+        for name in names:
+            row = db.execute('SELECT kind FROM roots WHERE name = ?', (name,)).fetchone()
+            if row is None:
+                raise KeyError(name)
+            if row[0] != 'snapshot':
+                raise ValueError(f'{name!r} is not a read-only snapshot')
+
+    def _read_extent_strict(self, start, length, packed, digest):
+        """Verify one extent like ``_read_verified``, but let file OSError rise.
+
+        Decode or digest failures return ``None`` (untrusted content); errors
+        from open/seek/read are system failures and must reach the caller.
+        """
+        with self.image.open('rb') as file:
+            file.seek(start * self._slot_size)
+            data = file.read(length)
+        try:
+            body = zlib.decompress(data) if packed else data
+        except zlib.error:
+            return None
+        if len(body) != self._block_size or sha256(body).digest() != digest:
+            return None
+        return body
+
+    def _retention_block_readable(self, db, name, block, retired):
+        """Whether one required block of one snapshot yields trusted bytes.
+
+        Holes read as zero. A failed or retired original falls back to the
+        snapshot's registered protection materials, exactly like ``read``;
+        without a trusted result the block is not readable. System I/O errors
+        from the image file propagate instead of being treated as corruption.
+        """
+        row = self._mapping_row(db, name, block)
+        if row is None:
+            return True
+        start, span, length, packed, digest = row
+        if not self._touches_retired(start, span, retired):
+            if self._read_extent_strict(start, length, packed, digest) is not None:
+                return True
+        if db.execute('SELECT 1 FROM snapshot_protections WHERE name = ?',
+                      (name,)).fetchone() is None:
+            return False
+        if db.execute('SELECT 1 FROM protection_blocks WHERE name = ? AND logical = ?',
+                      (name, block)).fetchone() is None:
+            return False
+        materials = db.execute(
+            'SELECT start, span, length, packed FROM protection_materials '
+            'WHERE name = ? AND logical = ? ORDER BY id', (name, block)).fetchall()
+        for mstart, mspan, mlength, mpacked in materials:
+            if self._touches_retired(mstart, mspan, retired):
+                continue
+            if self._read_extent_strict(mstart, mlength, mpacked, digest) is not None:
+                return True
+        return False
+
+    def recoverable_snapshots(self, snapshots, required_blocks):
+        """Return, in input order, the snapshots that read every required block.
+
+        Each named snapshot must be an existing read-only snapshot; the call is
+        read-only with respect to volume content, snapshots and protections
+        (interrupted-operation recovery still runs first, as for every access).
+        """
+        names = self._validate_retention_snapshots(snapshots)
+        required = self._validate_required_blocks(required_blocks)
+        with self._locked():
+            self._recover()
+            self._recover_transfer()
+            with self._transaction() as db:
+                self._resolve_snapshot_names(db, names)
+                retired = self._retired(db)
+                result = []
+                for name in names:
+                    if all(self._retention_block_readable(db, name, block, retired)
+                           for block in required):
+                        result.append(name)
+                return tuple(result)
+
+    @staticmethod
+    def _retention_slot_holders(db):
+        """Map every occupied slot to the holders that keep it occupied.
+
+        Holders are ``('m', root)`` mapping rows, ``('p', snapshot_name)``
+        protection materials and ``('d', None)`` in-flight delta extensions.
+        """
+        holders = {}
+
+        def add(start, span, holder):
+            for slot in range(start, start + span):
+                holders.setdefault(slot, set()).add(holder)
+
+        for root, start, span in db.execute('SELECT root, start, span FROM mapping'):
+            add(start, span, ('m', root))
+        for name, start, span in db.execute(
+                'SELECT name, start, span FROM protection_materials'):
+            add(start, span, ('p', name))
+        for start, span in db.execute('SELECT start, span FROM delta_extensions'):
+            add(start, span, ('d', None))
+        return holders
+
+    @staticmethod
+    def _retention_runs(slots, available):
+        runs = []
+        cursor = 0
+        while cursor < slots:
+            if cursor in available:
+                start = cursor
+                while cursor < slots and cursor in available:
+                    cursor += 1
+                runs.append((start, cursor - start))
+            else:
+                cursor += 1
+        return tuple(runs)
+
+    def _retention_place(self, encoded, runs, reclaim, quota):
+        """Pack every encoded block into disjoint contiguous run regions.
+
+        Returns ``{block: start_slot}`` or ``None``. A block whose region covers
+        any reclaimed slot charges its full encoded byte length against
+        ``quota`` (one block_size for the whole batch). Regions may span several
+        adjacent free and released slots inside one run.
+        """
+        ordered = sorted(encoded, key=lambda item: (-item['span'], item['block']))
+        placement = {}
+        intervals = []
+
+        def disjoint(start, span):
+            return all(start + span <= lo or hi <= start for lo, hi in intervals)
+
+        def search(index, quota_used):
+            if index == len(ordered):
+                return dict(placement)
+            item = ordered[index]
+            span, length, block = item['span'], item['length'], item['block']
+            for run_start, run_len in runs:
+                for offset in range(run_len - span + 1):
+                    start = run_start + offset
+                    if not disjoint(start, span):
+                        continue
+                    charged = any(slot in reclaim for slot in range(start, start + span))
+                    next_quota = quota_used + (length if charged else 0)
+                    if next_quota > quota:
+                        continue
+                    intervals.append((start, start + span))
+                    placement[block] = start
+                    found = search(index + 1, next_quota)
+                    if found is not None:
+                        return found
+                    intervals.pop()
+                    del placement[block]
+            return None
+
+        return search(0, 0)
+
+    @staticmethod
+    def _retention_holder_removable(holder, selected_set):
+        kind, key = holder
+        return kind in ('m', 'p') and key in selected_set
+
+    def write_with_retention(self, writes, snapshots, required_blocks, *,
+                             minimum, fault=None):
+        """Reclaim the minimum snapshot set needed to commit a whole batch.
+
+        Freshly judges snapshot recoverability for ``required_blocks`` under the
+        volume lock, enumerates deletion sets against the retention bottom line
+        and the reuse quota, picks the fewest deletions (input-position
+        lexicographic tie break), journals overwritten old bytes in
+        ``volume.retention`` (at most one block_size), syncs the batch and
+        commits snapshot deletion together with the live mapping swap atomically.
+        Returns the deleted snapshot names in input order.
+        """
+        self._check_retention_support()
+        encoded = self._validate_retention_writes(writes)
+        names = self._validate_retention_snapshots(snapshots)
+        required = self._validate_required_blocks(required_blocks)
+        if type(minimum) is not int or not 1 <= minimum <= len(names):
+            raise ValueError('minimum must be an integer from 1 to len(snapshots)')
+        with self._locked():
+            self._recover()
+            self._recover_transfer()
+            with self._transaction() as db:
+                self._resolve_snapshot_names(db, names)
+                retired = self._retired(db)
+                available = {
+                    name: all(self._retention_block_readable(db, name, block, retired)
+                              for block in required)
+                    for name in names}
+                reserved_slots = set()
+                for start, width in self._reservations(db):
+                    reserved_slots.update(range(start, start + width))
+                holders = self._retention_slot_holders(db)
+
+                best = None
+                for mask in range(1 << len(names)):
+                    selected = tuple(i for i in range(len(names))
+                                     if mask & (1 << i))
+                    retained_available = sum(
+                        1 for i in range(len(names))
+                        if i not in selected and available[names[i]])
+                    if retained_available < minimum:
+                        continue
+                    selected_set = {names[i] for i in selected}
+                    reclaim = set()
+                    free_slots = set()
+                    for slot in range(self._slots):
+                        if slot in retired or slot in reserved_slots:
+                            continue
+                        slot_holders = holders.get(slot)
+                        if not slot_holders:
+                            free_slots.add(slot)
+                        elif all(self._retention_holder_removable(holder, selected_set)
+                                 for holder in slot_holders):
+                            reclaim.add(slot)
+                    runs = self._retention_runs(
+                        self._slots, free_slots | reclaim)
+                    placement = self._retention_place(
+                        encoded, runs, reclaim, self._block_size)
+                    if placement is None:
+                        continue
+                    key = (len(selected), selected)
+                    if best is None or key < best[0]:
+                        best = (key, selected, placement, reclaim)
+                if best is None:
+                    raise NoSpace(
+                        'no retention plan satisfies the bottom line, reuse '
+                        'quota and whole-batch placement')
+                _key, selected_positions, placement, reclaim = best
+                selected_names = tuple(names[i] for i in selected_positions)
+
+                plan_writes = []
+                backup_specs = []
+                backup_blob = b''
+                # Journal the exact old bytes of every image range the batch
+                # overwrites inside slots still held by the selected objects.
+                # The placement quota bounds the total of these ranges by one
+                # block_size, so volume.retention stays within its cap.
+                for item in encoded:  # batch input order
+                    start = placement[item['block']]
+                    item['start'] = start
+                    touches_reclaim = any(
+                        slot in reclaim for slot in range(start, start + item['span']))
+                    if touches_reclaim:
+                        with self.image.open('rb') as file:
+                            file.seek(start * self._slot_size)
+                            original = file.read(item['length'])
+                        if len(original) != item['length']:
+                            raise IOError('retention source extent is truncated')
+                        backup_offset = len(backup_blob)
+                        backup_blob += original
+                        backup_specs.append({
+                            'block': item['block'],
+                            'target_offset': start * self._slot_size,
+                            'length': item['length'],
+                            'backup_offset': backup_offset})
+                    plan_writes.append({
+                        'block': item['block'], 'start': start,
+                        'span': item['span'], 'length': item['length'],
+                        'packed': item['packed'], 'digest': item['digest'].hex()})
+                if len(backup_blob) > self._block_size:
+                    raise NoSpace('retention reuse journal exceeds one block size')
+                plan = {'selected': list(selected_names),
+                        'positions': list(selected_positions),
+                        'writes': plan_writes, 'backup': backup_specs}
+                plan_text = json.dumps(plan, separators=(',', ':'))
+
+            # Phase A: the undo journal and the prepared decision metadata are
+            # durable first; then every new extent is synced to its slots.
+            if backup_blob:
+                with self._retention_stage.open('wb') as stage:
+                    stage.write(backup_blob)
+                    stage.flush()
+                    os.fsync(stage.fileno())
+            with self._transaction() as db:
+                db.execute('INSERT OR REPLACE INTO retention_state VALUES (1, ?, ?)',
+                           ('prepared', plan_text))
+            with self.image.open('r+b') as file:
+                for item in encoded:
+                    file.seek(item['start'] * self._slot_size)
+                    file.write(item['data'])
+                file.flush()
+                os.fsync(file.fileno())
+            if fault is not None:
+                fault('before_retention_decision')
+
+            # Phase B: snapshot exit and the whole live update take effect in
+            # one atomic transaction, together with the durable decision mark.
+            with self._transaction() as db:
+                for name in selected_names:
+                    db.execute('DELETE FROM snapshot_protections WHERE name = ?', (name,))
+                    db.execute('DELETE FROM roots WHERE name = ?', (name,))
+                for item in encoded:
+                    db.execute("REPLACE INTO mapping VALUES ('live',?,?,?,?,?,?)",
+                               (item['block'], item['start'], item['span'],
+                                item['length'], item['packed'], item['digest']))
+                db.execute('UPDATE retention_state SET phase = ? WHERE id = 1',
+                           ('committed',))
+            with self._transaction() as db:
+                db.execute('DELETE FROM retention_state WHERE id = 1')
+            with suppress(OSError):
+                self._retention_stage.unlink()
+            if fault is not None:
+                fault('after_retention_decision')
+            return selected_names
 
     def fork(self, name, *, base='live'):
         """Create a writable branch pinned to the current live or a snapshot."""

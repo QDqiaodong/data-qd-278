@@ -204,6 +204,63 @@ with tempfile.TemporaryDirectory() as folder:
 
 `protect_demo.py` runs this same arrangement with printed output, including the zero-budget refusal and the capacity recovered after unprotect. `test_protection.py` covers the full acceptance matrix, including the independent-process exit at `before_protection_publish` (verified from both the pre-existing and a reopened `Volume`), retry across reopenings, and a `rebuild_media` construction where the two protected blocks of one snapshot share a single original segment.
 
+## Querying recoverable points and reclaiming snapshots for a batch
+
+When several recovery points accumulate on a fixed-size copy-on-write volume, a write batch can only fit after deleting a few old snapshots — but deleting the wrong one may remove the only checkpoint that can actually restore an application. Two entries make that decision explicit and atomic. Both support volumes with at most 4096 logical blocks, 512 slots and 1 MiB logical blocks; lists and tuples are accepted wherever a sequence is passed. Malformed names, `live`, fork names, duplicate or out-of-range arguments and geometry beyond the gates raise `ValueError`; a well-formed name that does not exist raises `KeyError`. Older volumes open exactly as before and the limits only gate these entries.
+
+`recoverable_snapshots(snapshots, required_blocks)` returns the names of the usable recovery points **in the caller-given order** (the list is oldest-to-newest by the caller's age ordering; the volume never infers age). `snapshots` is 1–8 distinct existing read-only snapshot names and `required_blocks` is 1–8 distinct valid logical block numbers. A snapshot counts only when **every** required block yields trusted logical content through the same read rules as `read`: a mapping hole is the full zero block; an original that is retired, fails decoding or fails its SHA-256 check is retried through that snapshot's registered protection materials, which must themselves be read and verified against the snapshot's original digest. A snapshot with no trusted result for any required block is excluded and the remaining snapshots are still checked. Unlike corruption, an `OSError` raised by opening, seeking or reading the image (a temporarily inaccessible file) propagates to the caller instead of being mistaken for confirmed damage. The query only runs the standard interrupted-operation recovery first; it never writes volume content, snapshots or protections.
+
+`write_with_retention(writes, snapshots, required_blocks, *, minimum, fault=None)` commits 1–4 distinct `(block, body)` pairs (complete `block_size` bytes, encoded exactly like `write` with compression when it helps) using the same snapshot group and required blocks. Every call re-judges recoverability fresh inside the volume lock — a previous `recoverable_snapshots` result is never reused — then enumerates every subset of the group as a possible deletion set. `minimum` (an integer from 1 to `len(snapshots)`) is the number of **still-retained, currently recoverable** group snapshots the commit must leave; snapshots outside the group never count toward it and are never deleted. Occupancy is counted for every holder: `live`, retained snapshots, forks and their fixed baselines (`#base#…`), other protections and their materials, and in-flight delta extensions all keep their slots; reservations and retired slots are barriers; existing extents are never moved; and the current `live` extents of blocks this batch replaces are not counted as reclaimable source.
+
+For each candidate set the planner computes the healthy slots freed by deleting exactly that set's snapshots and their protections, merges them with the initially free runs, and packs the batch's encoded extents into disjoint contiguous regions (one region per block, in its encoded slot width; a region may cross free gaps and several released segments). A block whose region touches any slot still occupied at call start by a selected deletion object charges its **full encoded byte length** against a per-batch reuse quota of one `block_size`; the sum of those lengths must not exceed `block_size`. Among all sets satisfying the bottom line, the reuse quota and whole-batch placement, the call chooses the set with the fewest deleted snapshots; ties break by the ascending tuple of the deleted names' input positions in lexicographic order (so the input-earlier snapshot wins when two single-deletion plans are equivalent). Placement coordinates are implementation-defined. If no plan exists the call raises `NoSpace` before touching anything: image bytes, `live`, snapshots, protections and reservations are exactly as before, and real image I/O errors still propagate as `OSError`/`IOError`, distinct from `NoSpace`.
+
+On success the selected snapshots and **only** their protections are deleted and the whole batch is published to `live` in one atomic decision; the return value is the tuple of deleted snapshot names in input order (an empty tuple when initial free capacity already fit the batch and the bottom line held). Because deletion and the live swap are one effect, the batch and the snapshot exits become visible together. The only extra data file is `volume.retention`, at most one `block_size`: before overwriting slots still held by selected snapshots the operation journals the exact original bytes of those write ranges (their total is the reuse-quota sum), and SQLite's `retention_state` table records the recovery plan. Two optional hooks bracket the durable decision: `fault('before_retention_decision')` runs after the journal, the prepared metadata and all new bytes are durable but before the decision commits, and `fault('after_retention_decision')` runs after the atomic commit and residue cleanup, before the entry returns. The hook may exit the process; reentrancy is not required. On the next volume access — from an instance already open before the exit or a freshly reopened one — `_recover` finishes this operation's interruption first: a `prepared` exit replays the journal and restores the entire old `live` and all original snapshots (including their original corrupted bytes or read errors; bytes still held by original owners are never damaged, while batch bytes left in formerly free slots may remain), then removes the staging; the identical request is safe to retry. A `committed`/second-point exit converges directly on the full new batch with the selected snapshots gone and every other snapshot and reservation usable. Any interruption between the two points recovers to exactly one of those two complete states.
+
+```python
+# Runnable end-to-end: python3 -B retention_demo.py
+import tempfile
+
+from volume import NoSpace, Volume
+
+with tempfile.TemporaryDirectory() as folder:
+    v = Volume(folder, blocks=8, block_size=32, slot_size=16, slots=8)
+    v.write(0, b'F' * 32)
+    v.snapshot('first')                 # first pins block 0 at slot 0
+    v.write(0, bytes(range(32)))        # live moves to a two-slot extent
+    v.write(1, b'S' * 32)
+    v.snapshot('second')                # second pins block 1 at slot 3
+    v.write(1, bytes(range(32, 64)))    # live moves off slot 3
+
+    required = [0]
+    # Which checkpoints can really restore block 0 right now?
+    print(v.recoverable_snapshots(['first', 'second'], required))
+    # -> ('first', 'second')
+
+    # Free slots already hold the batch: nothing is deleted, returns ().
+    assert v.write_with_retention(
+        [(2, b'N' * 32)], ['first', 'second'], required, minimum=1) == ()
+
+    # Fill the volume, then demand that both snapshots survive: NoSpace and
+    # zero side effects, so the same call with minimum=1 is retryable.
+    v.write(3, b'M' * 32)
+    try:
+        v.write_with_retention(
+            [(4, b'R' * 32)], ['first', 'second'], required, minimum=2)
+    except NoSpace:
+        pass
+
+    # One deletion is enough; the tie-break removes the input-earlier name.
+    deleted = v.write_with_retention(
+        [(4, b'R' * 32)], ['first', 'second'], required, minimum=1)
+    assert deleted == ('first',)
+    assert v.read(4) == b'R' * 32
+    assert v.read(1, root='second') == b'S' * 32   # retained point stays usable
+    print('remaining recoverable:',
+          v.recoverable_snapshots(['second'], required))
+```
+
+After a `NoSpace` the call is a no-op and the identical arguments remain valid once capacity is freed (for example by dropping snapshots outside the group yourself, cancelling reservations, or retiring/repairing media). After a process interruption: if the process died at or before `before_retention_decision`, recovery restores the pre-call state and the same request can be reissued unchanged (the demo and `test_retention.py` verify an independent-process exit at both hooks through a pre-existing and a reopened instance); if it died at `after_retention_decision`, the batch is already committed and the deleted names are gone — verify the new `live` values and the surviving snapshots instead of reissuing, which would raise `KeyError` for the deleted names. `retention_demo.py` prints this flow and `test_retention.py` covers the first acceptance layout (protected `newest` recovering a corrupted shared extent, the `NoSpace` refusal before and after unprotect, deleting only `old-a`/`old-b`, the `old-a` branch pinning slots and its discard releasing them), the 11-byte/33-byte reuse-quota scenario with the isolating reservation, the input-order tie break, and both crash recoveries.
+
 ## Copying snapshots between volumes with a delta
 
 `export_delta(base, target, sink, *, fault=None)` streams the logical blocks that differ between two read-only snapshots as one self-describing binary package, and `apply_delta(source, *, fault=None)` decides whether to adopt it. Names must be existing snapshots; a missing name is a `KeyError` while `live`, a fork or a malformed name is a `ValueError`. Both snapshots' logical versions are fixed before the first byte is emitted, so deleting or recreating either name mid-stream cannot change what is sent. Equality is whole-block content, so a hole and an explicitly stored zero block are the same. Only differing blocks appear: a zero target block is a bodiless record, any other block carries its whole verified, uncompressed bytes. Both calls return the target checkpoint id as lowercase hex.
@@ -263,6 +320,7 @@ python3 -m venv .venv
 .venv/bin/python -B -m unittest -v
 .venv/bin/python -B demo.py
 .venv/bin/python -B protect_demo.py
+.venv/bin/python -B retention_demo.py
 ```
 
 ```text
